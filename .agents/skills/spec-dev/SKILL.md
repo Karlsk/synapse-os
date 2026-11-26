@@ -40,7 +40,8 @@ $ARGUMENTS
   4. Spec 与 `AGENTS.md` / `.specify/memory/constitution.md` 冲突、Spec 内部自相矛盾、或 Spec 与仓库代码现状冲突；
   5. 需要修改前序 PR（`SA-01` ~ `SA-<N-1>`）已交付的导出契约（尤其是 `internal/core/{apperror,egress,tenant,crypto,eventbus,model,store,spi,api}` 与 `internal/infra/*`）；
   6. Spec 要求的第三方依赖不在 `synapse-server/go.mod` 中且不在 `AGENTS.md §2.1` 锁定技术栈清单内（如意外要求引入 Redis / ClickHouse / GORM / 反射 DI 一律停下拦截）；
-  7. 需要偏离 L0–L6 单向分层或同层平行模块禁互引规则（L1–L5 任意不同顶层模块间禁止直接 `import`，必须经 L0 `core/spi`/`core/store`/`core/eventbus` 倒置解耦）、V1 商业裁剪边界（如恢复公网自助注册 `POST /api/v1/orgs`、24 性格预设、4 套已裁剪 SaaS 连接器）或 `cmd/synapse-server/wire.go` 零反射显式装配原则。
+  7. 需要偏离 L0–L6 单向分层或同层平行模块禁互引规则（L1–L5 任意不同顶层模块间禁止直接 `import`，必须经 L0 `core/spi`/`core/store`/`core/eventbus` 倒置解耦）、V1 商业裁剪边界（如恢复公网自助注册 `POST /api/v1/orgs`、24 性格预设、4 套已裁剪 SaaS 连接器）或 `cmd/synapse-server/wire.go` 零反射显式装配原则；
+  8. **Go Spec 与 Java 参考源码（`../orgin/SuperAgent`）存在冲突**：在核验 Java 参考实现时，一旦发现行为语义、字段/枚举定义、状态流转、空参/错误边界、协议格式或前端文案与本篇 Go Spec 不一致（哪怕疑似属于未注明的裁剪或改动），**严禁自行取舍或默默以某一方覆盖另一方，必须立即暂停并逐项列出 Spec 与 Java 的具体差异（附精确文件路径与行号），等待人工明确确认后再继续**。
 - **反作弊**：严禁删断言、滥用 `t.Skip`（仅允许 `db.NewTestSchemaDB` 在未设 `TEST_POSTGRES_DSN` 时按规范跳过）、调低覆盖率门槛或绕过 `-race` 让测试变绿。实现错修实现；怀疑 Spec/测试有误时停下报告。未全绿绝不宣称完成。
 - **Git 绝对红线（严禁自动操作）**：全程**严禁自动执行 `git add`、`git commit`、`git push`**，亦禁止调用 `/speckit-git-commit` 自动提交钩子；任何暂存、提交、推送操作都必须等待用户显式下达指令。本 Skill 仅在第 7 步验收报告末尾给出建议 commit message。
 - **单篇边界**：每次仅处理**一篇** Spec；连续多篇时必须逐篇通过各自的验收门再进入下一篇。
@@ -66,11 +67,16 @@ $ARGUMENTS
 1. **读三样**（完整读取，不凭记忆）：
    - 本篇 Spec 全文——重点 `§1 背景与范围`、`§2 交付物表`、`§3 数据库设计`、`§4 冻结契约`、`§5 行为语义`、`§6 任务清单`、`§7 文档同步`、`§8 测试清单`、`§9 验收门`、`§10 可提交节点`；
    - Spec 头「上位契约」列出的对应章节，以及 `AGENTS.md`、`.specify/memory/constitution.md`；
-   - Spec 头「前置依赖」的前序 PR 交付物清单及 `docs/SuperAgent-Go/DDD/README.md` 看板状态（若本篇引用了 `../orgin/SuperAgent` Java 行号且语义有细节疑问，按需只读核验原版行为，但一切裁剪与缺陷修复以 Go Spec 为准）。
-2. **前置依赖存在性检查**：核实前置 PR 的核心包/文件/导出符号已在 `synapse-server/` 落地（首篇 `SA-01` 无业务前置，仅需确认 `synapse-server/go.mod` 为 `go 1.26.1`）。任何前置缺失 → **停下报告「需先完成 SA-XX / spec NN」**，不得跳篇自造。
-3. **构建与测试基线**：在 `synapse-server/` 下运行 `go build ./... && go test -race ./...`（若尚无任何 `.go` 源文件如首篇 `SA-01` 开工前，确认 `go.mod` 合法即可）。基线不绿立即停下报告，不在脏基线上开工。
-4. **既有代码模式对齐**：若仓库已有同层或相邻包代码，先快速检索确认错误包装（`apperror`）、上下文传递（`tenant.Require` / `tenant.Detach`）、日志脱敏（`obs`）、Store/Handler 既有风格，确保新代码与仓内风格一致。
-5. **分支准备**：`before_specify` hook（`/speckit-git-feature`）会按规范创建 feature 分支；若未自动切分支，则遵循规范创建分支（如 `001-sa01-config-obs-lifecycle`），避免直接在 `main` 上大改。
+   - Spec 头「前置依赖」的前序 PR 交付物清单及 `docs/SuperAgent-Go/DDD/README.md` 看板状态。
+2. **分层参考 Java 源码（`../orgin/SuperAgent`）与冲突必停**：Java 原版是核心设计与行为参照，按本篇层级执行以下必读深度：
+   - **L0 底座与纯契约层（`SA-01`–`SA-06`）**：以 Go Spec 冻结契约为主；**必读**含纯算法、加密/网络协议、路径/校验规则或中文错误文案的 Java 源码；纯 POJO/接口按需抽查。
+   - **L1 PG 存储层（`SA-07`–`SA-10`）**：**必读**对应 `AbstractJdbc*Store.java` 核对空参短路、排序、三态返回与软删去重等隐含语义；SQL 与迁移结构严格按 Go PG17 Spec 编写（不搬运原版 MySQL 缺陷）。
+   - **L1 运行时与 L2–L5 业务/Web 层（`SA-11`–`SA-40`）**：开工前**强制通读**本篇映射的全部 Java Service / Runner / Controller 原码，完整掌握状态机、Prompt 模板、并发边界及前端依赖的 JSON 字段与文案细节，再叠加 Go Spec 的 V1 裁剪与缺陷修复。
+   - **Spec 与 Java 冲突必停（硬规则）**：核验过程中**一旦发现 Go Spec 与 Java 原码存在冲突**，无论差异大小，**必须立即暂停并列出双方具体差异（含精确文件与行号），交由人工明确拍板后再继续**，严禁自行猜断或擅自修改 Spec。
+3. **前置依赖存在性检查**：核实前置 PR 的核心包/文件/导出符号已在 `synapse-server/` 落地（首篇 `SA-01` 无业务前置，仅需确认 `synapse-server/go.mod` 为 `go 1.26.1`）。任何前置缺失 → **停下报告「需先完成 SA-XX / spec NN」**，不得跳篇自造。
+4. **构建与测试基线**：在 `synapse-server/` 下运行 `go build ./... && go test -race ./...`（若尚无任何 `.go` 源文件如首篇 `SA-01` 开工前，确认 `go.mod` 合法即可）。基线不绿立即停下报告，不在脏基线上开工。
+5. **既有代码模式对齐**：若仓库已有同层或相邻包代码，先快速检索确认错误包装（`apperror`）、上下文传递（`tenant.Require` / `tenant.Detach`）、日志脱敏（`obs`）、Store/Handler 既有风格，确保新代码与仓内风格一致。
+6. **分支准备**：`before_specify` hook（`/speckit-git-feature`）会按规范创建 feature 分支；若未自动切分支，则遵循规范创建分支（如 `001-sa01-config-obs-lifecycle`），避免直接在 `main` 上大改。
 
 ---
 
