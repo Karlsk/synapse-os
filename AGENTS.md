@@ -230,5 +230,5 @@ synapse-os/
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
-shell commands, and other important information, read [specs/004-sa04-tenant-crypto-bus-archguard/plan.md](specs/004-sa04-tenant-crypto-bus-archguard/plan.md)
+shell commands, and other important information, read [specs/005-sa05-core-domain-platform-assets/plan.md](specs/005-sa05-core-domain-platform-assets/plan.md)
 <!-- SPECKIT END -->
