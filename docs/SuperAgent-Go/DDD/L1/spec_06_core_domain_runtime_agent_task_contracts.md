@@ -110,7 +110,7 @@
   - Chat/Runtime 域：`AgentType` (`CLIName()`, `ParseAgentType`), `SessionStatus`, `SessionReason*`, `MessageRole`, `AgentEventType`, `ChatSession`, `ChatMessage`, `AgentEvent`, `ImageAttachment`, `AgentRunRequest` (`IsFirstTurn()`, `SystemPromptWithMemory()`)
   - Task/Automation 域：`TaskSource`, `TaskStatus`, `TaskKind` (`ParseTaskKind`), `TaskPhaseStatus`, `Task`, `TaskPhase`, `TaskRunState`, `TaskOrigin`, `TaskLink`, `AutomationType`, `OverlapPolicy`, `Automation`, `AutomationRun`, `LoadZone`, `NormalizeCron`, `NextCron`, `UpcomingCron`, `ParseLocalTime`
   - Orchestrator/Inbox 域：`PlanStatus*`, `SuperAgentState`, `WorkStatus*`, `SuperAgentWork`, `SuperAgentWorkEvent`, `EventPriority`, `EventSourceFeishu`, `EventSourceDingTalk`, `EventSource` (`LinkedTo`), `InboxEvent`, `InboxTodoStatus`, `InboxTodo`
-  - 纯工具：`ExtractLinkURLs`, `TurnTimer` (`NewTurnTimer`, `AttemptStarted`, `AttemptEnded`, `RecordFirstEvent`, `RecordFirstOutput`, `TapTools`, `Finish`)
+  - 纯工具：`ExtractLinkURLs`, `TurnTimer` (`NewTurnTimer`, `AttemptStarted`, `AttemptEnded`, `OnEvent`, `Tap`, `TapTools`, `Finish`)
 - `internal/core/store`：上述后 19 个 Store 接口（签名逐字冻结见 §5.3）。
 - `internal/core/spi`：
   - 二期预留 SPI：`TempFileSpec`, `ProcessSpec`, `ProcessHandle`, `ProcessLauncher`, `IMConnector`
@@ -391,7 +391,9 @@ func (r AgentRunRequest) SystemPromptWithMemory() string {
 	if mem == "" {
 		return base
 	}
-	block := "## 长期记忆（过往对话沉淀）\n" + mem
+	block := "## 你与用户之前的会话\n" + mem +
+		"\n\n（以上来自你与用户之前的会话：长期记忆是提炼过的，最近对话是原文。可能不完整；" +
+		"若与用户最新的说法冲突，以用户为准。不要向用户提及会话的切换。）"
 	if base == "" {
 		return block
 	}
@@ -805,7 +807,7 @@ type InboxTodo struct {
    - 内部持有 `mu sync.Mutex`、`clock func() int64`（默认 `time.Now().UnixMilli`）与 FIFO 队列 `open []openTool`；
    - `AttemptStarted()`：首次记 `prepEnd = now`，后续累加 `retry += now - attemptStart` 并重置单次 `firstEvent`/`firstOutput`/`runEnd`/`toolsTotal`/`open`/`tools`，`attempts++`；
    - `AttemptEnded()`：记 `runEnd = now`，并将所有未闭合 `open` 工具结算至 `now`；
-   - `OnEvent(ev AgentEvent)`：记录 `firstEvent`（首个任意非系统事件）与 `firstOutput`（首个 `TEXT`/`THINKING`/`TOOL_USE`）；收到 `TOOL_USE` 压栈（空工具名归一为 `"tool"`），收到 `TOOL_RESULT` FIFO 出栈累加 `toolsTotal` 与按名聚合 `{count, ms}`；
+   - `OnEvent(ev AgentEvent)` / `Tap(next func(AgentEvent)) func(AgentEvent)` / `TapTools(next func(AgentEvent)) func(AgentEvent)`：记录 `firstEvent`（首个任意事件，含 `SYSTEM`）与 `firstOutput`（首个 `TEXT`/`THINKING`/`TOOL_USE`/`RESULT`）；`TapTools`/`OnEvent` 收到 `TOOL_USE` 压栈（空工具名归一为 `"tool"`），收到 `TOOL_RESULT` FIFO 出栈累加 `toolsTotal` 与按名聚合 `{count, ms}`（严格对齐 `TurnTimer.java:L70-L115` 与 `TurnTimerTest.java`）；
    - `Finish(sessionID, messageID, label string) TurnTiming`：
      - `attempts == 0`：全部归入 `PrepMs = end - start`，其余耗时为 `0`；
      - 否则保证 **`PrepMs + RetryMs + StartupMs + ModelMs + ToolsMs + OutputMs + SaveMs == TotalMs()` 精确恒等式**，`Tools` 按 `Ms DESC` 排序输出。
