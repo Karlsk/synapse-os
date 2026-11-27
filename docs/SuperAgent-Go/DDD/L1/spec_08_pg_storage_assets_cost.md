@@ -10,8 +10,8 @@
   - [_epic/L2/spec_06_assets_files_projects_skills.md](../_epic/L2/spec_06_assets_files_projects_skills.md) §3
   - [_epic/L3/spec_07_cost_catalog_router_usage.md](../_epic/L3/spec_07_cost_catalog_router_usage.md) §3
 - **前置依赖**：
-  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapPGError`、`db.NewTestSchema(t)`）
-  - `L1/spec_05`（`SA-05`：`internal/core/{domain,store,tenant,apperror}`）
+  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapError`、`db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）
+  - `L1/spec_05`（`SA-05`：`internal/core/{model,store,tenant,apperror}`）
   - `L1/spec_07`（`SA-07`：`internal/storage/postgres/{migrations.go,helpers.go,guard_test.go}` 及 `00001`–`00002`）
 - **下游消费者**：`SA-10`（全量 47 表端到端迁移与 38 Store 装配）、`SA-21`–`SA-25`（L2 工作文件 Local/S3、虚拟目录、协作项目、技能库、L3 模型价格目录与智能路由、Token 五维用量与耗时分析）
 
@@ -33,7 +33,7 @@
    - *说明*：模型目录价格覆盖与路由模式配置复用 `SA-07` 的 `system_setting` 表及 `model_provider.models_json`（JSONB），本篇不重复建表。
 
 **本篇边界**：
-- 本篇所有 Store 均通过 `SA-07` 建立的 `baseStore` 严格复用 `L0/spec_02` `internal/infra/db`（`db.QuerierFromCtx`、`db.MapPGError`、`db.NewTestSchema(t)`），并自动受 `SA-07` `guard_test.go` 的 SQL 静态校验与 Go AST 租户守卫约束；
+- 本篇所有 Store 均通过 `SA-07` 建立的 `baseStore` 严格复用 `L0/spec_02` `internal/infra/db`（`db.QuerierFromCtx`、`db.MapError`、`db.NewTestSchemaDB(t, MigrationsFS, "migrations")`），并自动受 `SA-07` `guard_test.go` 的 SQL 静态校验与 Go AST 租户守卫约束；
 - 不含文件对象读写（Local/S3 留给 `SA-21`）、目录 3 层校验（`SA-22`）、技能磁盘安装（`SA-24`）及价格目录刷新/计费公式（`SA-25`）；不引入任何外部内存缓存组件。
 
 ---
@@ -328,7 +328,7 @@ var (
 沿用 `SA-07` 与 `L0/spec_02` 统一错误契约：
 - 全部 9 个 Store 均为租户隔离 Store，缺失 `companyID` 时立即返回 `tenant.ErrMissingTenant`；
 - 单行查询（`ProjectStore.Find`、`ProjectItemStore.ProjectOf`、`WorkFileStore.Find`、`FileFolderStore.Find`、`SkillStore.Find`/`Binding`、`SkillDeletionStore.Find`）遇 `pgx.ErrNoRows` 统一返回 `(nil, nil)` 或 `("", false, nil)` / `(nil, false, nil)`；
-- `TaskModelChoiceStore.Save` 同一 `(company_id, task_id, seq)` 重复写入触发 PG `23505` → 经 `db.MapPGError` 映射为 `apperror.Conflict`；
+- `TaskModelChoiceStore.Save` 同一 `(company_id, task_id, seq)` 重复写入触发 PG `23505` → 经 `db.MapError` 映射为 `apperror.Conflict`；
 - `TurnTimingStore.Save` 序列化 `Tools` 失败或读取非法 JSONB 时返回包装错误（绝不静默丢弃工具耗时统计）。
 
 ### 4.4 SQL 契约（本篇 9 Store 写策略、冲突语义与排序对照）
@@ -343,7 +343,7 @@ var (
 | 6 | `SkillDeletionStore` (`skill_deletion`) | `REPLACE INTO` (`MysqlSkillDeletionStore.java:L36`, `AbstractJdbcSkillDeletionStore.java:L50`) | `Save`: `INSERT INTO skill_deletion (...) ON CONFLICT (company_id, id) DO UPDATE SET skill_id=..., skill_name=..., agent_id=..., requester=..., session_id=..., message_id=..., status=..., updated_at=...` | `ForAgent`: `WHERE company_id=$1 AND agent_id=$2 ORDER BY created_at DESC` |
 | 7 | `TaskModelChoiceStore` (`task_model_choice`) | `INSERT` (`JdbcTaskModelChoiceStore.java:L42-L54`) | `Save`: `INSERT INTO task_model_choice (company_id, task_id, seq, decided_by, difficulty, tier, model, cli, judge, candidates, reasoning, created_at) VALUES ($1..$12)`（不可变追加审计行） | `List`: `WHERE company_id=$1 AND task_id=$2 ORDER BY seq ASC` |
 | 8 | `UsageStore` (`token_usage`) | `INSERT` (`JdbcUsageStore.java:L71-L93`) | `Save`: `INSERT INTO token_usage (company_id, id, at, user_name, source, agent_id, task_id, session_id, cli, model, input_tokens, cache_read, cache_write, cache_write_1h, output_tokens, reasoning, cost_usd, cli_cost_usd) VALUES ($1..$18)` | `ForTask`: `WHERE company_id=$1 AND task_id=$2 ORDER BY at ASC`；`Between`: `at >= $2 AND at < $3`（`userID != ""` 追加 `AND user_name = $4`）`ORDER BY at ASC` |
-| 9 | `TurnTimingStore` (`turn_timing`) | `REPLACE INTO` (`MysqlTurnTimingStore.java:L40`, `AbstractJdbcTurnTimingStore.java:L62-L72`) | `Save`: `INSERT INTO turn_timing (company_id, message_id, session_id, label, started_at, finished_at, prep_ms, startup_ms, model_ms, tools_ms, output_ms, retry_ms, save_ms, attempts, tools) VALUES ($1..$15) ON CONFLICT (company_id, message_id) DO UPDATE SET ...` | `ForSessions`: 空切片立即返 `[]domain.TurnTiming{}, nil`（仍先检验租户），否则 `session_id = ANY($2::text[]) ORDER BY started_at ASC` |
+| 9 | `TurnTimingStore` (`turn_timing`) | `REPLACE INTO` (`MysqlTurnTimingStore.java:L40`, `AbstractJdbcTurnTimingStore.java:L62-L72`) | `Save`: `INSERT INTO turn_timing (company_id, message_id, session_id, label, started_at, finished_at, prep_ms, startup_ms, model_ms, tools_ms, output_ms, retry_ms, save_ms, attempts, tools) VALUES ($1..$15) ON CONFLICT (company_id, message_id) DO UPDATE SET ...` | `ForSessions`: 空切片立即返 `[]model.TurnTiming{}, nil`（仍先检验租户），否则 `session_id = ANY($2::text[]) ORDER BY started_at ASC` |
 
 ---
 
@@ -367,11 +367,11 @@ func (s *workFileStore) Link(ctx context.Context, fileID, sessionID, messageID s
 		ON CONFLICT (company_id, file_id, message_id) DO NOTHING`,
 		cid, fileID, sessionID, messageID, utc(time.Now()),
 	)
-	return db.MapPGError("work_file_ref.link", err)
+	return db.MapError("work_file_ref.link", err)
 }
 
 // ListFor 利用 PG17 数组参数 ANY($3::text[])：即使 agentIDs 为空切片，ANY('{}'::text[]) 也自然求值 false，无需动态拼接占位符。
-func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []string) ([]domain.WorkFile, error) {
+func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []string) ([]model.WorkFile, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return nil, err
@@ -390,7 +390,7 @@ func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []st
 		cid, owner, agentIDs,
 	)
 	if err != nil {
-		return nil, db.MapPGError("work_file.list_for", err)
+		return nil, db.MapError("work_file.list_for", err)
 	}
 	defer rows.Close()
 	return scanWorkFiles(rows) // tags 使用 splitLines 解析
@@ -411,17 +411,17 @@ func (s *workFileStore) Messages(ctx context.Context, fileIDs []string) (map[str
 		 WHERE company_id = $1 AND file_id = ANY($2::text[])
 		 ORDER BY created_at ASC`, cid, fileIDs)
 	if err != nil {
-		return nil, db.MapPGError("work_file_ref.messages", err)
+		return nil, db.MapError("work_file_ref.messages", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var fid, mid string
 		if err := rows.Scan(&fid, &mid); err != nil {
-			return nil, db.MapPGError("work_file_ref.messages.scan", err)
+			return nil, db.MapError("work_file_ref.messages.scan", err)
 		}
 		out[fid] = append(out[fid], mid)
 	}
-	return out, db.MapPGError("work_file_ref.messages.rows", rows.Err())
+	return out, db.MapError("work_file_ref.messages.rows", rows.Err())
 }
 ```
 
@@ -450,7 +450,7 @@ func (s *skillStore) Binding(ctx context.Context, ownerType, ownerID string) ([]
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, db.MapPGError("skill_binding.get", err)
+		return nil, false, db.MapError("skill_binding.get", err)
 	}
 	return splitCSV(csv), true, nil
 }
@@ -481,7 +481,7 @@ func nullableStringToDecimal(s *string) (*decimal.Decimal, error) {
 	return &v, nil
 }
 
-func (s *usageStore) Between(ctx context.Context, userID string, from, to time.Time) ([]domain.UsageRecord, error) {
+func (s *usageStore) Between(ctx context.Context, userID string, from, to time.Time) ([]model.UsageRecord, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return nil, err
@@ -507,7 +507,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 			 ORDER BY at ASC`, cid, utc(from), utc(to), userID)
 	}
 	if err != nil {
-		return nil, db.MapPGError("token_usage.between", err)
+		return nil, db.MapError("token_usage.between", err)
 	}
 	defer rows.Close()
 	return scanUsageRecords(rows)
@@ -518,7 +518,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 
 > **Java 源码对照**：`superagent-storage/src/main/java/com/superagent/storage/jdbc/AbstractJdbcTurnTimingStore.java:L31-L72`、`MysqlTurnTimingStore.java:L40`。
 - 写入前若 `t.Tools == nil` 归一化为空 JSON 数组 `[]`（保证 `tools` 列恒为合法 JSON 数组而非 `null`）；
-- 读取时 `json.Unmarshal` 还原 `[]domain.ToolTime`，支持任意中文、制表符、换行工具名无损往返；
+- 读取时 `json.Unmarshal` 还原 `[]model.ToolTime`，支持任意中文、制表符、换行工具名无损往返；
 - `ForSessions(ctx, []string{})` 在完成 `s.company(ctx)` 租户校验后直接返回空切片，不发起无意义 DB 查询。
 
 ---
@@ -526,7 +526,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 ## 6. 任务清单（TDD 粒度）
 
 - [ ] **T1**: 新增迁移脚本 `internal/storage/postgres/migrations/00003_assets_cost.sql`（13 张全租户表与全部索引），运行 `guard_test.go` 校验全部表/索引符合 `company_id` 守卫规则。
-- [ ] **T2**: 编写 `internal/storage/postgres/store_assets_test.go`（先红灯：覆盖 6 个资产 Store 的 CRUD、并发 `Link`、`Binding` 三态、`FileFolder` 软删与跨租户隔离，使用 `db.NewTestSchema(t)`）。
+- [ ] **T2**: 编写 `internal/storage/postgres/store_assets_test.go`（先红灯：覆盖 6 个资产 Store 的 CRUD、并发 `Link`、`Binding` 三态、`FileFolder` 软删与跨租户隔离，使用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）。
 - [ ] **T3**: 实现 `internal/storage/postgres/store_assets.go`（`ProjectStore`、`ProjectItemStore`、`WorkFileStore`、`FileFolderStore`、`SkillStore`、`SkillDeletionStore`），跑通 `store_assets_test.go` 与 `guard_test.go`。
 - [ ] **T4**: 编写 `internal/storage/postgres/store_cost_analytics_test.go`（先红灯：覆盖 `TaskModelChoiceStore` 追加与顺序读、`UsageStore` `NUMERIC(16,6)` 精度与 `[from, to)` 边界、`TurnTimingStore` JSONB 工具列表往返）。
 - [ ] **T5**: 实现 `internal/storage/postgres/store_cost_analytics.go`（`TaskModelChoiceStore`、`UsageStore`、`TurnTimingStore`），跑通 `store_cost_analytics_test.go`。
@@ -564,7 +564,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 - [ ] `go test -race ./internal/storage/postgres -run Test.*Guard` 零外部依赖秒级全绿
 - [ ] `TEST_POSTGRES_DSN=... go test -race -cover ./internal/storage/postgres/...` 全绿，覆盖率 ≥ 80%
 - [ ] §2 交付物 5 项、§3 `00003_assets_cost.sql` 全部 13 张表/索引及 9 个 Store 编译期断言逐项核对无遗漏
-- [ ] `SA-07` 前置回归测试全绿；`00003` 可在 `db.NewTestSchema(t)` 中干净完成 `Up → Down → Up`
+- [ ] `SA-07` 前置回归测试全绿；`00003` 可在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 中干净完成 `Up → Down → Up`
 
 ---
 

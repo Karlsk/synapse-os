@@ -10,8 +10,8 @@
   - [_epic/L3/spec_09_agent_chat_liveturn_memory_collab.md](../_epic/L3/spec_09_agent_chat_liveturn_memory_collab.md) §3
   - [_epic/L3/spec_10_task_codingflow_pool_watchdog_automation.md](../_epic/L3/spec_10_task_codingflow_pool_watchdog_automation.md) §3
 - **前置依赖**：
-  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapPGError`、`db.NewTestSchema(t)`）
-  - `L1/spec_06`（`SA-06`：`internal/core/{domain,store}` 中 Agent/Chat/Task/Automation 领域模型与 14 个 Store 接口）
+  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapError`、`db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）
+  - `L1/spec_06`（`SA-06`：`internal/core/{model,store}` 中 Agent/Chat/Task/Automation 领域模型与 14 个 Store 接口）
   - `L1/spec_07`（`SA-07`：`internal/storage/postgres/{migrations.go,helpers.go,guard_test.go}`）
 - **下游消费者**：`SA-10`（全量 47 表端到端迁移与 38 Store 装配）、`SA-27`–`SA-32`（L3 Agent 协作、实时对话 SSE/LiveTurn、长期记忆、异步任务 8 态执行器、任务看门狗与定时/Webhook 自动化）
 
@@ -35,7 +35,7 @@
 **本篇边界与跨篇衔接说明**：
 - 成本路由决策表 `task_model_choice`（`TaskModelChoiceStore`）因由 `internal/cost` 路由器直写，已归属 `SA-08`（`00003_assets_cost.sql`）；
 - `superagent_state.tracked_json` 废弃列清理归属 `SA-10`（`00006_event_orchestrator.sql`）；
-- 本篇全部 14 个 Store 均复用 `L0/spec_02` `internal/infra/db`（`db.QuerierFromCtx`、`db.MapPGError`、`db.NewTestSchema(t)`）与 `SA-07` `baseStore`/`guard_test.go`，不含 SSE 内存广播（`LiveTurn`）、任务调度池或 `robfig/cron` 触发器（留给 `SA-27`–`SA-32`），零外部缓存组件。
+- 本篇全部 14 个 Store 均复用 `L0/spec_02` `internal/infra/db`（`db.QuerierFromCtx`、`db.MapError`、`db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）与 `SA-07` `baseStore`/`guard_test.go`，不含 SSE 内存广播（`LiveTurn`）、任务调度池或 `robfig/cron` 触发器（留给 `SA-27`–`SA-32`），零外部缓存组件。
 
 ---
 
@@ -393,10 +393,10 @@ var (
 
 ### 4.3 错误语义
 
-严格复用 `L0/spec_02` `db.MapPGError` 与 `SA-07` 错误归一化约定：
+严格复用 `L0/spec_02` `db.MapError` 与 `SA-07` 错误归一化约定：
 - 全部 14 个 Store 均为租户隔离 Store，缺失 `companyID` 时立即返 `tenant.ErrMissingTenant`；
 - 单条查找（`AgentStore.Find`、`AgentInviteStore.Find`、`AgentParentStore.ParentOf`、`AgentMemoryStateStore.Find`、`ChatStore.FindSession`、`TaskStore.FindTask`、`TaskPhaseStore.FindPhasesJSON`、`TaskRunStateStore.Find`、`TaskAgentStore.AgentOf`/`Origin`、`TaskLinkStore.Find`、`AutomationStore.Find`/`FindRunByTask`）遇 `pgx.ErrNoRows` 统一返回 `(nil, nil)` 或 `("", false, nil)` / `(nil, false, nil)`；
-- `AgentStore.Create` 重复主键返回 `apperror.Conflict`（经 `db.MapPGError` 映射 `23505`）；
+- `AgentStore.Create` 重复主键返回 `apperror.Conflict`（经 `db.MapError` 映射 `23505`）；
 - `TaskPhaseStore.Save` 对空切片默认回退 `[]byte("[]")`，非法 JSON 载荷由 PG17 `22P02` 映射为 `apperror.InvalidArg`。
 
 ### 4.4 SQL 契约（本篇 14 Store 写策略、冲突语义与排序对照）
@@ -427,7 +427,7 @@ var (
 > **Java 源码对照**：`superagent-storage/src/main/java/com/superagent/storage/jdbc/AbstractJdbcChatStore.java:L163-L173`、`MysqlChatStore.java:L49-L58`。
 
 ```go
-func (s *chatStore) AppendEvent(ctx context.Context, e domain.AgentEvent) (int64, error) {
+func (s *chatStore) AppendEvent(ctx context.Context, e model.AgentEvent) (int64, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return 0, err
@@ -439,10 +439,10 @@ func (s *chatStore) AppendEvent(ctx context.Context, e domain.AgentEvent) (int64
 		RETURNING id`,
 		cid, e.SessionID, e.MessageID, e.Seq, string(e.Type), e.Payload, utc(e.CreatedAt),
 	).Scan(&id)
-	return id, db.MapPGError("chat.append_event", err)
+	return id, db.MapError("chat.append_event", err)
 }
 
-func (s *chatStore) ListEventsAfter(ctx context.Context, sessionID string, afterID int64, limit int) ([]domain.AgentEvent, error) {
+func (s *chatStore) ListEventsAfter(ctx context.Context, sessionID string, afterID int64, limit int) ([]model.AgentEvent, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return nil, err
@@ -457,7 +457,7 @@ func (s *chatStore) ListEventsAfter(ctx context.Context, sessionID string, after
 		 ORDER BY id ASC
 		 LIMIT $4`, cid, sessionID, afterID, limit)
 	if err != nil {
-		return nil, db.MapPGError("chat.list_events_after", err)
+		return nil, db.MapError("chat.list_events_after", err)
 	}
 	defer rows.Close()
 	return scanAgentEvents(rows)
@@ -477,7 +477,7 @@ func (s *agentLogStore) Prune(ctx context.Context, before time.Time, keepPerAgen
 	if _, err := s.q(ctx).Exec(ctx,
 		`DELETE FROM agent_log WHERE company_id = $1 AND at_time < $2`,
 		cid, utc(before)); err != nil {
-		return db.MapPGError("agent_log.prune_time", err)
+		return db.MapError("agent_log.prune_time", err)
 	}
 	if keepPerAgent <= 0 {
 		return nil
@@ -494,7 +494,7 @@ func (s *agentLogStore) Prune(ctx context.Context, before time.Time, keepPerAgen
 			WHERE rn > $2
 		 ) victim
 		 WHERE a.company_id = $1 AND a.id = victim.id`, cid, keepPerAgent)
-	return db.MapPGError("agent_log.prune_cap", err)
+	return db.MapError("agent_log.prune_cap", err)
 }
 ```
 
@@ -516,7 +516,7 @@ func (s *agentLogStore) Prune(ctx context.Context, before time.Time, keepPerAgen
 ## 6. 任务清单（TDD 粒度）
 
 - [ ] **T1**: 新增 `internal/storage/postgres/migrations/00004_agent_chat_memory.sql`（9 表）与 `00005_task_automation.sql`（8 表），确认已彻底移除 `agent.character_key`/`agent.tier`/`task.tier`/`automation.tier` 且补齐 `agent_event.id BIGSERIAL`；运行 `guard_test.go` 验证 17 表静态守卫全绿。
-- [ ] **T2**: 编写 `internal/storage/postgres/store_agent_chat_test.go`（先红灯：覆盖 7 个 Agent/Chat Store，重点含 `agent_event` 并发写入与游标增量拉取、`agent_log.Prune` 窗口函数双维裁剪、跨租户隔离，使用 `db.NewTestSchema(t)`）。
+- [ ] **T2**: 编写 `internal/storage/postgres/store_agent_chat_test.go`（先红灯：覆盖 7 个 Agent/Chat Store，重点含 `agent_event` 并发写入与游标增量拉取、`agent_log.Prune` 窗口函数双维裁剪、跨租户隔离，使用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）。
 - [ ] **T3**: 实现 `internal/storage/postgres/store_agent_chat.go`（7 个 Store），验证 `store_agent_chat_test.go` 与 `guard_test.go` 全绿。
 - [ ] **T4**: 编写 `internal/storage/postgres/store_task_automation_test.go`（先红灯：覆盖 7 个 Task/Automation Store，重点含 `task.spend` 6 位小数往返、`task_phase` JSONB、`task_link` 幂等不覆盖、`automation` 删除保留 `automation_run`）。
 - [ ] **T5**: 实现 `internal/storage/postgres/store_task_automation.go`（7 个 Store），验证 `store_task_automation_test.go` 全绿。
@@ -555,7 +555,7 @@ func (s *agentLogStore) Prune(ctx context.Context, before time.Time, keepPerAgen
 - [ ] `TEST_POSTGRES_DSN=... go test -race -cover ./internal/storage/postgres/...` 全绿，覆盖率 ≥ 80%
 - [ ] §2 交付物 6 项、§3 全量 17 张表/索引及 14 个 Store 编译期断言逐项核对无遗漏
 - [ ] 核查 `00004`+`00005` 零 `character_key`、零 `*.tier` 废弃列，`agent_event` 已含 `id BIGSERIAL` 与 `PRIMARY KEY (company_id, id)`
-- [ ] `SA-07`/`SA-08` 前置回归全绿；`00004`–`00005` 在 `db.NewTestSchema(t)` 中干净完成 `Up → Down → Up`
+- [ ] `SA-07`/`SA-08` 前置回归全绿；`00004`–`00005` 在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 中干净完成 `Up → Down → Up`
 
 ---
 

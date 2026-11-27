@@ -10,8 +10,8 @@
   - [_epic/L1/spec_02_storage_postgres_migrations.md](../_epic/L1/spec_02_storage_postgres_migrations.md)（47 表 + 38 Store 归档母本）
   - [SuperAgent/09_数据存储模型全量设计.md](../../../SuperAgent/09_数据存储模型全量设计.md)
 - **前置依赖**：
-  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `pgxpool` 连接池、`db.Querier`、`db.QuerierFromCtx(ctx, pool)`、`db.TxManager`、`db.MapPGError`、`db.Migrate`/`db.MigrateDown`/`db.MigrateDownOne`、`db.NewTestSchema(t)`）
-  - `L1/spec_05`（`SA-05`：`internal/core/{domain,store,tenant,apperror}` 中的租户/认证/组织/设置/连接器/供应商领域模型与 Store 接口）
+  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `pgxpool` 连接池、`db.Querier`、`db.QuerierFromCtx(ctx, pool)`、`db.TxManager`、`db.MapError`、`db.MigrateUp`/`db.MigrateDownOne`/`db.MigrateVersion`、`db.NewTestSchemaDB(t, fs, dir)`）
+  - `L1/spec_05`（`SA-05`：`internal/core/{model,store,tenant,apperror}` 中的租户/认证/组织/设置/连接器/供应商领域模型与 Store 接口）
 - **下游消费者**：`SA-08`（资产与成本存储）、`SA-09`（Agent/任务存储）、`SA-10`（事件/编排存储与全量 38 Store 装配）、`SA-15`–`SA-20`（L2 平台治理、认证会话、用户组织、系统设置、供应商密钥池与连接器业务域）
 
 ---
@@ -20,7 +20,7 @@
 
 本篇交付 `synapse-server`（`module github.com/Karlsk/synapse-os`，`go 1.26.1`）**L1 PostgreSQL 17 存储实现层 (`internal/storage/postgres`)** 的首篇基础包，严格复用 `L0/spec_02 (SA-02)` 提供的 `internal/infra/db` 连接池、事务与 `goose/v3` 迁移基础设施（绝不重复造轮子），完成以下四项核心交付：
 
-1. **内嵌迁移入口与公共存储基类 (`migrations.go`, `helpers.go`)**：声明 `//go:embed migrations/*.sql` 文件系统，将迁移升降级委托给 `internal/infra/db`；封装 `baseStore` 统一经由 `db.QuerierFromCtx(ctx, pool)` 获取连接/事务句柄、经由 `tenant.Require(ctx)` 强制校验租户上下文、经由 `db.MapPGError(op, err)` 统一转换 PG 错误码，并提供 UTC 毫秒截断与 CSV/换行序列化助手。
+1. **内嵌迁移入口与公共存储基类 (`migrations.go`, `helpers.go`)**：声明 `//go:embed migrations/*.sql` 文件系统，将迁移升降级委托给 `internal/infra/db`；封装 `baseStore` 统一经由 `db.QuerierFromCtx(ctx, pool)` 获取连接/事务句柄、经由 `tenant.Require(ctx)` 强制校验租户上下文、经由 `db.MapError(op, err)` 统一转换 PG 错误码，并提供 UTC 毫秒截断与 CSV/换行序列化助手。
 2. **前 2 个 PG17 版本化迁移文件（共 10 张表：2 全局 + 8 租户）**：
    - `00001_platform_core.sql`（6 张表）：`company`、`user_session`（V1 新增持久化登录会话表，彻底替代 JVM 内存 `HttpSession`，零外部缓存依赖）、`app_user`、`user_manager`、`user_team`、`system_setting`；
    - `00002_providers_connectors.sql`（4 张表）：`connector`、`connector_credential`、`model_provider`（`models_json` 升级 PG17 原生 `JSONB`）、`provider_credential`；
@@ -29,7 +29,7 @@
 4. **静态 + 运行时多租户隔离守卫 (`guard_test.go`)**：升级复刻 Java `TenantScopeGuardTest.java:L20-L68`，用 Go 标准库 `go/parser` + `go/ast` 同步审查迁移 SQL 与 Store 方法体 AST，确保所有含 `company_id` 的表结构与查询均强制带租户谓词且永不在 `-- +goose Up` 中删表；随 `SA-08`–`SA-10` 逐批合入自动覆盖全量表与 Store，并在 `SA-10` 锁定终态 **47 表 / 38 Store** 精确守恒。
 
 **本篇边界与 47 表 / 38 Store 切分口径**：
-- **不重复造基础设施**：`pgxpool.Pool` 初始化、`TimeZone=UTC` 会话参数、`TxManager`（含 PG `SAVEPOINT` 嵌套事务）、`MapPGError`、`goose/v3` 执行引擎及 `NewTestSchema(t)` 均由 `L0/spec_02 (internal/infra/db)` 交付，本篇仅消费不重实现。
+- **不重复造基础设施**：`pgxpool.Pool` 初始化、`TimeZone=UTC` 会话参数、`TxManager`（含 PG `SAVEPOINT` 嵌套事务）、`MapError`、`goose/v3` 执行引擎及 `NewTestSchemaDB(t, MigrationsFS, "migrations")` 均由 `L0/spec_02 (internal/infra/db)` 交付，本篇仅消费不重实现。
 - **跨篇归属说明**：
   - 资产（项目/文件/目录/技能）与成本（`task_model_choice`/`token_usage`/`turn_timing`）共 13 表 / 9 Store 归属 `SA-08`（`00003_assets_cost.sql`）；
   - Agent/对话/记忆与任务/自动化共 17 表 / 14 Store 归属 `SA-09`（`00004_agent_chat_memory.sql` + `00005_task_automation.sql`）；
@@ -44,14 +44,14 @@
 | # | 交付物 | 落位（`synapse-server/` 下） | 类型 | 对应 Java 参考路径（`/Users/gaorenjie/Documents/Coding/aiops-workspace/orgin/SuperAgent/`） |
 |---|---|---|---|---|
 | 1 | `goose` 内嵌迁移文件系统与升降级入口（委托 `internal/infra/db`） | `internal/storage/postgres/migrations.go` | 新增 | `superagent-storage/src/main/java/com/superagent/storage/jdbc/TenantSchema.java`（V1 升级替代） |
-| 2 | 公共读写基类 `baseStore`（复用 `db.QuerierFromCtx`、`tenant.Require`、`db.MapPGError`）与 UTC/文本转换助手 | `internal/storage/postgres/helpers.go` | 新增 | `superagent-storage/src/main/java/com/superagent/storage/jdbc/TenantSchema.java:L24-L27` |
+| 2 | 公共读写基类 `baseStore`（复用 `db.QuerierFromCtx`、`tenant.Require`、`db.MapError`）与 UTC/文本转换助手 | `internal/storage/postgres/helpers.go` | 新增 | `superagent-storage/src/main/java/com/superagent/storage/jdbc/TenantSchema.java:L24-L27` |
 | 3 | 平台核心 6 表 PG17 迁移脚本（含 V1 新增 `user_session`） | `internal/storage/postgres/migrations/00001_platform_core.sql` | 新增 | `JdbcCompanyStore.java:L21-L32`, `MysqlUserStore.java:L13-L31`, `MysqlOrgStore.java:L14-L29`, `MysqlSystemSettingStore.java:L12-L18` |
 | 4 | 供应商与连接器 4 表 PG17 迁移脚本 | `internal/storage/postgres/migrations/00002_providers_connectors.sql` | 新增 | `MysqlConnectorStore.java:L13-L27`, `MysqlConnectorCredentialStore.java:L13-L23`, `MysqlModelProviderStore.java:L13-L30`, `MysqlProviderCredentialStore.java:L10-L30` |
 | 5 | 租户、会话、用户、组织 4 个 PG Store 实现 | `internal/storage/postgres/store_tenant_auth.go` | 新增 | `JdbcCompanyStore.java`, `AbstractJdbcUserStore.java`, `MysqlUserStore.java`, `AbstractJdbcOrgStore.java`, `MysqlOrgStore.java` |
 | 6 | 系统设置、连接器/凭证、模型供应商/密钥池 5 个 PG Store 实现 | `internal/storage/postgres/store_platform.go` | 新增 | `AbstractJdbcSystemSettingStore.java`, `MysqlSystemSettingStore.java`, `AbstractJdbcConnectorStore.java`, `MysqlConnectorStore.java`, `AbstractJdbcConnectorCredentialStore.java`, `MysqlConnectorCredentialStore.java`, `AbstractJdbcModelProviderStore.java`, `MysqlModelProviderStore.java`, `AbstractJdbcProviderCredentialStore.java`, `MysqlProviderCredentialStore.java` |
 | 7 | 静态 SQL + Go AST 多租户隔离与禁删表守卫 + 运行时租户隔离验证辅助 | `internal/storage/postgres/guard_test.go` | 新增 | `superagent-storage/src/test/java/com/superagent/storage/jdbc/TenantScopeGuardTest.java:L20-L68` |
-| 8 | 平台核心 4 Store 集成单测（复用 `db.NewTestSchema(t)`） | `internal/storage/postgres/store_tenant_auth_test.go` | 新增 | `CompanyStoreTest.java`, `UserStoreTest.java`, `OrgStoreTest.java` |
-| 9 | 设置/连接器/供应商 5 Store 集成单测（复用 `db.NewTestSchema(t)`） | `internal/storage/postgres/store_platform_test.go` | 新增 | `SystemSettingStoreTest.java`, `ConnectorStoreTest.java`, `ModelProviderStoreTest.java`, `ProviderCredentialStoreTest.java` |
+| 8 | 平台核心 4 Store 集成单测（复用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")`） | `internal/storage/postgres/store_tenant_auth_test.go` | 新增 | `CompanyStoreTest.java`, `UserStoreTest.java`, `OrgStoreTest.java` |
+| 9 | 设置/连接器/供应商 5 Store 集成单测（复用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")`） | `internal/storage/postgres/store_platform_test.go` | 新增 | `SystemSettingStoreTest.java`, `ConnectorStoreTest.java`, `ModelProviderStoreTest.java`, `ProviderCredentialStoreTest.java` |
 
 ---
 
@@ -301,9 +301,9 @@ var (
 
 ### 4.3 错误语义
 
-本篇严格复用 `L0/spec_02` 的 `db.MapPGError(op, err)` 与 `L1/spec_05` 的 `tenant.Require(ctx)`：
+本篇严格复用 `L0/spec_02` 的 `db.MapError(op, err)` 与 `L1/spec_05` 的 `tenant.Require(ctx)`：
 - **`pgx.ErrNoRows` 归一化**：所有单行查询方法（`CompanyStore.Find`、`SessionStore.Find`、`UserStore.FindBy*`、`OrgStore.Manager`、`ConnectorStore.FindConnector`、`ConnectorCredentialStore.Find`、`ModelProviderStore.FindByID`/`FindByKey`、`ProviderCredentialStore.Find`）遇 `pgx.ErrNoRows` 统一返回 `(nil, nil)` 或 `("", false, nil)`，严禁将 `pgx.ErrNoRows` 泄漏至 L2 业务层。
-- **PG 错误码映射（经 `db.MapPGError`）**：
+- **PG 错误码映射（经 `db.MapError`）**：
   - `23505`（`unique_violation`）→ `apperror.Conflict(...)`（例如 `uq_app_user_username`、`uq_model_provider_key`）；
   - `22001`（超长截断）/ `22P02`（非法文本格式）→ `apperror.InvalidArg(...)`；
   - `57014`（查询取消）/ `context.Canceled` / `context.DeadlineExceeded` → 原样透传上下文错误；
@@ -346,15 +346,25 @@ import (
 var MigrationsFS embed.FS
 
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	return db.Migrate(ctx, pool, MigrationsFS, "migrations")
+	_, err := db.MigrateUp(ctx, pool, MigrationsFS, "migrations")
+	return err
 }
 
 func MigrateDown(ctx context.Context, pool *pgxpool.Pool) error {
-	return db.MigrateDown(ctx, pool, MigrationsFS, "migrations")
+	for {
+		v, err := db.MigrateVersion(ctx, pool, MigrationsFS, "migrations")
+		if err != nil || v <= 0 {
+			return err
+		}
+		if _, err := db.MigrateDownOne(ctx, pool, MigrationsFS, "migrations"); err != nil {
+			return err
+		}
+	}
 }
 
 func MigrateDownOne(ctx context.Context, pool *pgxpool.Pool) error {
-	return db.MigrateDownOne(ctx, pool, MigrationsFS, "migrations")
+	_, err := db.MigrateDownOne(ctx, pool, MigrationsFS, "migrations")
+	return err
 }
 ```
 
@@ -460,7 +470,7 @@ func splitLines(raw string) []string {
 > **Java 源码对照**：`superagent-storage/src/main/java/com/superagent/storage/jdbc/MysqlUserStore.java:L43-L56`、`AbstractJdbcUserStore.java:L56-L103`。
 
 ```go
-func (s *userStore) Save(ctx context.Context, u domain.User) (*domain.User, error) {
+func (s *userStore) Save(ctx context.Context, u model.User) (*model.User, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return nil, err
@@ -477,7 +487,7 @@ func (s *userStore) Save(ctx context.Context, u domain.User) (*domain.User, erro
 		utc(u.UpdatedAt), u.MustChangePassword,
 	)
 	if err != nil {
-		return nil, db.MapPGError("user.update", err) // 改名撞 uq_app_user_username -> 409 Conflict
+		return nil, db.MapError("user.update", err) // 改名撞 uq_app_user_username -> 409 Conflict
 	}
 	if tag.RowsAffected() == 0 {
 		_, err = s.q(ctx).Exec(ctx, `
@@ -490,7 +500,7 @@ func (s *userStore) Save(ctx context.Context, u domain.User) (*domain.User, erro
 			utc(u.CreatedAt), utc(u.UpdatedAt), u.MustChangePassword,
 		)
 		if err != nil {
-			return nil, db.MapPGError("user.insert", err) // 23505 -> apperror.Conflict
+			return nil, db.MapError("user.insert", err) // 23505 -> apperror.Conflict
 		}
 	}
 	return &u, nil
@@ -502,11 +512,11 @@ func (s *userStore) Save(ctx context.Context, u domain.User) (*domain.User, erro
 > **V1 新增**：彻底替代原版 JVM 内存 `HttpSession`，`Touch` 在认证中间件滑动续期与改密清除强制标记时更新。
 
 ```go
-func (s *sessionStore) Find(ctx context.Context, id string) (*domain.UserSession, error) {
+func (s *sessionStore) Find(ctx context.Context, id string) (*model.UserSession, error) {
 	if id == "" {
 		return nil, nil
 	}
-	var out domain.UserSession
+	var out model.UserSession
 	err := s.q(ctx).QueryRow(ctx, `
 		SELECT id, company_id, user_id, password_ok, expires_at, created_at, updated_at
 		  FROM user_session
@@ -516,7 +526,7 @@ func (s *sessionStore) Find(ctx context.Context, id string) (*domain.UserSession
 		return nil, nil
 	}
 	if err != nil {
-		return nil, db.MapPGError("session.find", err)
+		return nil, db.MapError("session.find", err)
 	}
 	return &out, nil
 }
@@ -524,7 +534,7 @@ func (s *sessionStore) Find(ctx context.Context, id string) (*domain.UserSession
 func (s *sessionStore) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
 	tag, err := s.q(ctx).Exec(ctx, `DELETE FROM user_session WHERE expires_at < $1`, utc(now))
 	if err != nil {
-		return 0, db.MapPGError("session.delete_expired", err)
+		return 0, db.MapError("session.delete_expired", err)
 	}
 	return tag.RowsAffected(), nil
 }
@@ -543,7 +553,7 @@ func (s *orgStore) SetTeams(ctx context.Context, userID string, teams []string) 
 		q := s.q(txCtx) // 自动取得 WithinTx 注入的 pgx.Tx / SAVEPOINT
 		if _, err := q.Exec(txCtx,
 			`DELETE FROM user_team WHERE company_id = $1 AND username = $2`, cid, userID); err != nil {
-			return db.MapPGError("org.clear_teams", err)
+			return db.MapError("org.clear_teams", err)
 		}
 		for _, tp := range teams {
 			if tp == "" {
@@ -553,7 +563,7 @@ func (s *orgStore) SetTeams(ctx context.Context, userID string, teams []string) 
 				INSERT INTO user_team (company_id, username, team_path)
 				VALUES ($1, $2, $3)
 				ON CONFLICT (company_id, username, team_path) DO NOTHING`, cid, userID, tp); err != nil {
-				return db.MapPGError("org.insert_team", err)
+				return db.MapError("org.insert_team", err)
 			}
 		}
 		return nil
@@ -620,7 +630,7 @@ var globalStoreReceivers = map[string]bool{
 
 - [ ] **T1**: 创建 `internal/storage/postgres/migrations/00001_platform_core.sql`（6 表）与 `00002_providers_connectors.sql`（4 表），实现 `migrations.go` 与 `helpers.go`（严格复用 `L0/spec_02` `internal/infra/db`）。
 - [ ] **T2**: **守卫先行（TDD）**：编写 `internal/storage/postgres/guard_test.go`（SQL 迁移守卫 + Go AST 方法级 `s.company(ctx)` & SQL `company_id` 谓词双守卫 + 运行时 `assertTenantFailClosed` 辅助），跑 `go test ./internal/storage/postgres -run Test.*Guard` 验证 10 表 DDL 合规。
-- [ ] **T3**: 编写 `store_tenant_auth_test.go`（先红灯：覆盖 `CompanyStore`、`SessionStore`、`UserStore` 同名不覆写冲突、`OrgStore` 事务回滚与跨租户隔离），使用 `db.NewTestSchema(t)` 隔离测试 schema。
+- [ ] **T3**: 编写 `store_tenant_auth_test.go`（先红灯：覆盖 `CompanyStore`、`SessionStore`、`UserStore` 同名不覆写冲突、`OrgStore` 事务回滚与跨租户隔离），使用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 隔离测试 schema。
 - [ ] **T4**: 实现 `store_tenant_auth.go`（`CompanyStore`、`SessionStore`、`UserStore`、`OrgStore` 4 个 Store），验证 `store_tenant_auth_test.go` 与 `guard_test.go` 全绿。
 - [ ] **T5**: 编写 `store_platform_test.go`（先红灯：覆盖 `SystemSettingStore`、`ConnectorStore`、`ConnectorCredentialStore`、`ModelProviderStore` JSONB 往返与 `uq_model_provider_key` 冲突、`ProviderCredentialStore` 软删保留 `key_hash` 与跨租户隔离）。
 - [ ] **T6**: 实现 `store_platform.go`（`SystemSettingStore`、`ConnectorStore`、`ConnectorCredentialStore`、`ModelProviderStore`、`ProviderCredentialStore` 5 个 Store），跑全包 `go test -race -cover ./internal/storage/postgres/...` 验证全绿且覆盖率 ≥ 80%。
@@ -641,7 +651,7 @@ var globalStoreReceivers = map[string]bool{
 |---|---|---|---|
 | 1 | SQL 迁移租户与禁删表守卫 | `internal/storage/postgres/guard_test.go` | `00001`+`00002` 解析出 10 张表；`-- +goose Up` 零 `DROP TABLE`；8 张租户表全部 `company_id VARCHAR(64) NOT NULL` 且为 PK/唯一约束/索引首列 |
 | 2 | Go AST 方法级与 SQL 谓词租户守卫 | `internal/storage/postgres/guard_test.go` | 除 `companyStore`/`sessionStore` 外，7 个租户 Store 的所有导出方法 AST 均调用 `s.company(ctx)` 且其内全部 SQL 字面量均含 `company_id` |
-| 3 | `00001`–`00002` `goose Up / Down / Up` 幂等 | `internal/storage/postgres/store_tenant_auth_test.go` | 在 `db.NewTestSchema(t)` 独立 schema 执行 `Migrate` → 重复 `Migrate` 幂等 → `MigrateDownOne`×2 清空 10 表 → 再次 `Migrate` 成功 |
+| 3 | `00001`–`00002` `goose Up / Down / Up` 幂等 | `internal/storage/postgres/store_tenant_auth_test.go` | 在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 独立 schema 执行 `Migrate` → 重复 `Migrate` 幂等 → `MigrateDownOne`×2 清空 10 表 → 再次 `Migrate` 成功 |
 | 4 | `CompanyStore` CRUD 与可空配额字段 | `internal/storage/postgres/store_tenant_auth_test.go` | `MaxUsers`/`MaxRunningTasks`/`MonthlyTokens` 的 `nil` vs `0` vs 正数精确往返；`List` 按 `created_at ASC` 排序 |
 | 5 | `SessionStore` 过期过滤、滑动续期与按用户吊销 | `internal/storage/postgres/store_tenant_auth_test.go` | 过期会话 `Find` 返回 `(nil, nil)`；`Touch` 原子更新 `password_ok`/`expires_at`；`DeleteByUser` 仅删指定租户指定用户；`DeleteExpired` 返回精确删除行数 |
 | 6 | `UserStore.Save` 严防重名覆写与部分索引查找 | `internal/storage/postgres/store_tenant_auth_test.go` | 用户 A 占用 `alice` 后，以新 UUID 保存 `alice` 返回 `apperror.CodeConflict` 且用户 A 记录完好；同租户多用户空 `phone`/`external_id` 不冲突；`FindByPhone("")` 返 `(nil, nil)` |

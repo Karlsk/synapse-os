@@ -10,8 +10,8 @@
   - [_epic/L4/spec_11_event_feishu_dingtalk_inbox_triage.md](../_epic/L4/spec_11_event_feishu_dingtalk_inbox_triage.md) §3
   - [_epic/L4/spec_12_orchestrator_superagent_dual_half.md](../_epic/L4/spec_12_orchestrator_superagent_dual_half.md) §3
 - **前置依赖**：
-  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapPGError`、`db.Migrate`/`MigrateDown`/`MigrateDownOne`、`db.NewTestSchema(t)`）
-  - `L1/spec_06`（`SA-06`：`internal/core/{domain,store}` 中 SuperAgent/Inbox/EventSource/Notice 领域模型与 Store 接口）
+  - `L0/spec_02`（`SA-02`：`internal/infra/db` 提供的 `db.QuerierFromCtx`、`db.TxManager`、`db.MapError`、`db.MigrateUp`/`db.MigrateDownOne`/`db.MigrateVersion`、`db.NewTestSchemaDB(t, fs, dir)`）
+  - `L1/spec_06`（`SA-06`：`internal/core/{model,store}` 中 SuperAgent/Inbox/EventSource/Notice 领域模型与 Store 接口）
   - `L1/spec_07`（`SA-07`）、`L1/spec_08`（`SA-08`）、`L1/spec_09`（`SA-09`）（共已交付 40 表 + 32 Store）
 - **下游消费者**：`SA-33`–`SA-37`（L4 飞书/钉钉 IM 长连接收件箱分诊、个人 SuperAgent 双半编排与计划审批）、`SA-41`（L6 `cmd/synapse-server/wire.go` 装配全部 38 Store 与 `migrate` CLI 子命令）
 
@@ -28,7 +28,7 @@
 2. **全量 47 表 + 38 Store 收口装配与端到端校验 (`stores.go`, `guard_test.go`, `e2e_migration_test.go`)**：
    - 新增 `stores.go` 冻结导出 `Stores` 聚合结构体与 `NewStores(pool *pgxpool.Pool, tx store.TxManager) *Stores`，对全部 **38 个 `store.*` 接口**进行编译期实现校验，供 `SA-41` `cmd/synapse-server/wire.go` 一行装配；
    - 升级锁定 `guard_test.go` 终态守恒断言：**精确 47 张表（2 全局 + 45 租户）**、**精确 38 个 Store 实现（2 全局 + 36 租户）**，零遗漏、零重复、零 `DROP TABLE`；
-   - 编写 `e2e_migration_test.go`，在 `db.NewTestSchema(t)` 独立 PG17 schema 中对全部 6 个迁移脚本（`00001`–`00006`）执行全链路 `Up → 幂等 Up → pg_tables 48 表校验（47 业务/全局表 + 1 goose_db_version）→ 逐级 Down×6 零残表校验 → 再次 Up → NewStores 38 Store 全非 nil 装配与基础探活`。
+   - 编写 `e2e_migration_test.go`，在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 独立 PG17 schema 中对全部 6 个迁移脚本（`00001`–`00006`）执行全链路 `Up → 幂等 Up → pg_tables 48 表校验（47 业务/全局表 + 1 goose_db_version）→ 逐级 Down×6 零残表校验 → 再次 Up → NewStores 38 Store 全非 nil 装配与基础探活`。
 
 **本篇边界**：本篇不含飞书/钉钉 WebSocket 长连接、四级分诊规则、SuperAgent 双半编排循环或待办通知事件监听（留给 `SA-33`–`SA-37`），不含 `cmd/synapse-server` CLI 与后台定时清理协程接线（留给 `SA-41`），严禁引入任何外部内存缓存组件。
 
@@ -282,7 +282,7 @@ func NewStores(pool *pgxpool.Pool, tx store.TxManager) *Stores
 
 ### 4.3 错误语义
 
-严格复用 `L0/spec_02` `db.MapPGError` 与 `SA-07` 错误归一化约定：
+严格复用 `L0/spec_02` `db.MapError` 与 `SA-07` 错误归一化约定：
 - 全部 6 个新增 Store 均为租户隔离 Store，缺失 `companyID` 时立即返 `tenant.ErrMissingTenant`；
 - 单条查找（`SuperAgentStateStore.Find`、`SuperAgentWorkStore.Find`、`InboxEventStore.FindEvent`、`InboxTodoStore.Find`、`EventSourceStore.Find`、`NoticeStore.Find`/`FindByKey`）遇 `pgx.ErrNoRows` 统一返回 `(nil, nil)`；
 - `InboxEventStore.InsertIfAbsent` 遇主键重复绝不报错，正常返回 `(false, nil)`；
@@ -310,7 +310,7 @@ func NewStores(pool *pgxpool.Pool, tx store.TxManager) *Stores
 
 ```go
 // InsertIfAbsent 利用 PG17 ON CONFLICT DO NOTHING 原子判重：多实例/断线重放同条飞书或钉钉消息，仅首次返回 true。
-func (s *inboxEventStore) InsertIfAbsent(ctx context.Context, e domain.InboxEvent) (bool, error) {
+func (s *inboxEventStore) InsertIfAbsent(ctx context.Context, e model.InboxEvent) (bool, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return false, err
@@ -327,14 +327,14 @@ func (s *inboxEventStore) InsertIfAbsent(ctx context.Context, e domain.InboxEven
 		e.TriageReason, e.Processed, e.Handling, utcPtr(e.OccurredAt), utc(e.ReceivedAt), utc(e.UpdatedAt),
 	)
 	if err != nil {
-		return false, db.MapPGError("inbox_event.insert_if_absent", err)
+		return false, db.MapError("inbox_event.insert_if_absent", err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
 
 // NoticeStore.Save 按逻辑唯一键 (company_id, owner, notice_key) 幂等更新，防止事件并发触发重复通知；
 // List 严格排除 kind = 'TRACK'（仅作为内部追踪哨兵，不在首页通知列表展示）。
-func (s *noticeStore) Save(ctx context.Context, n domain.Notice) error {
+func (s *noticeStore) Save(ctx context.Context, n model.Notice) error {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return err
@@ -351,7 +351,7 @@ func (s *noticeStore) Save(ctx context.Context, n domain.Notice) error {
 		cid, n.ID, n.Owner, n.Key, string(n.Kind), string(n.State), n.Title, n.Body, n.Actor,
 		n.LinkType, n.LinkID, utc(n.CreatedAt), utc(n.UpdatedAt),
 	)
-	return db.MapPGError("notice.save", err)
+	return db.MapError("notice.save", err)
 }
 ```
 
@@ -428,10 +428,10 @@ func NewStores(pool *pgxpool.Pool, tx store.TxManager) *Stores {
 ## 6. 任务清单（TDD 粒度）
 
 - [ ] **T1**: 新增 `internal/storage/postgres/migrations/00006_event_orchestrator.sql`（7 张全租户表），确认已移除 `superagent_state.tracked_json` 与 `event_source` 5 废弃列 + `secretary_agent_id`。
-- [ ] **T2**: 编写 `internal/storage/postgres/store_event_orchestrator_test.go`（先红灯：覆盖 6 个 Store，重点测 `InboxEventStore.InsertIfAbsent` 16 协程并发去重、`NoticeStore` 按 `(owner, notice_key)` 幂等覆盖及排除 `TRACK`、`SuperAgentStateStore` JSONB 往返、跨租户隔离，使用 `db.NewTestSchema(t)`）。
+- [ ] **T2**: 编写 `internal/storage/postgres/store_event_orchestrator_test.go`（先红灯：覆盖 6 个 Store，重点测 `InboxEventStore.InsertIfAbsent` 16 协程并发去重、`NoticeStore` 按 `(owner, notice_key)` 幂等覆盖及排除 `TRACK`、`SuperAgentStateStore` JSONB 往返、跨租户隔离，使用 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")`）。
 - [ ] **T3**: 实现 `internal/storage/postgres/store_event_orchestrator.go`（6 个 Store），跑通 `store_event_orchestrator_test.go`。
 - [ ] **T4**: 实现 `internal/storage/postgres/stores.go`（`Stores` 与 `NewStores` 装配全部 38 Store），升级 `guard_test.go` 锁定精确 **47 表 / 38 Store** 静态与 AST 守恒断言。
-- [ ] **T5**: 编写并跑通 `internal/storage/postgres/e2e_migration_test.go`：在 `db.NewTestSchema(t)` 独立 PG17 schema 中验证全 6 迁移文件 `Up → 幂等 Up → 校验 48 表（47 + goose_db_version）→ Down×6 零残表 → 再次 Up → NewStores 38 Store 全非 nil 装配 + 双租户基础探活`。
+- [ ] **T5**: 编写并跑通 `internal/storage/postgres/e2e_migration_test.go`：在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 独立 PG17 schema 中验证全 6 迁移文件 `Up → 幂等 Up → 校验 48 表（47 + goose_db_version）→ Down×6 零残表 → 再次 Up → NewStores 38 Store 全非 nil 装配 + 双租户基础探活`。
 - [ ] **T6**: 全量运行 `TEST_POSTGRES_DSN=... go test -race -cover ./internal/storage/postgres/... ./internal` 验证全绿且覆盖率 ≥ 80%。
 
 ---
@@ -453,7 +453,7 @@ func NewStores(pool *pgxpool.Pool, tx store.TxManager) *Stores {
 | 4 | `InboxEventStore` 并发去重、`Pending` 队列与 `DeleteBefore` | `internal/storage/postgres/store_event_orchestrator_test.go` | 16 协程并发 `InsertIfAbsent` 同 ID 仅精确 1 次返 `true`；`Pending` 仅返 `processed=FALSE` 且按 `received_at ASC`；`Recent` 按 `received_at DESC`；`DeleteBefore(cutoff)` 返回精确删除数且不影响另一租户 |
 | 5 | `InboxTodoStore` & `EventSourceStore` 净化字段读写 | `internal/storage/postgres/store_event_orchestrator_test.go` | `InboxTodoStore.List` 按 `created_at DESC`；`EventSourceStore` `LastHourlyAt == nil` 与非空精确往返，`ListEnabled("feishu")` 仅返 `enabled=TRUE` |
 | 6 | `NoticeStore` 唯一键并发 Upsert 与 `TRACK` 过滤 | `internal/storage/postgres/store_event_orchestrator_test.go` | 相同 `(owner, notice_key)` 换新 `id` 调用 `Save` 不报 `23505` 而原地覆盖更新；`List` 自动排除 `kind='TRACK'` 并按 `updated_at DESC LIMIT $n` |
-| 7 | 全量 6 迁移文件端到端 `goose Up → Down → Up` | `internal/storage/postgres/e2e_migration_test.go` | 在 `db.NewTestSchema(t)` 独立 schema 执行全量 `Migrate` 后，查 `information_schema.tables` 精确等于 **48 张表**（47 业务/全局表 + `goose_db_version`）；重复 `Migrate` 幂等；`MigrateDownOne` 连续 6 次后零业务表残留；再次 `Migrate` 恢复 47 表 |
+| 7 | 全量 6 迁移文件端到端 `goose Up → Down → Up` | `internal/storage/postgres/e2e_migration_test.go` | 在 `db.NewTestSchemaDB(t, MigrationsFS, "migrations")` 独立 schema 执行全量 `Migrate` 后，查 `information_schema.tables` 精确等于 **48 张表**（47 业务/全局表 + `goose_db_version`）；重复 `Migrate` 幂等；`MigrateDownOne` 连续 6 次后零业务表残留；再次 `Migrate` 恢复 47 表 |
 | 8 | `NewStores` 38 Store 完整注册装配与跨租户冒烟 | `internal/storage/postgres/e2e_migration_test.go` | 反射校验 `Stores` 全部 39 个字段（`Tx` + 38 Store）非 `nil`；通过 `Stores` 在 `acme` 与 `beta` 双租户下完成事务写入、回滚与跨租户不可见端到端验证 |
 
 ---

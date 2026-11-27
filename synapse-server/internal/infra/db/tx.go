@@ -34,14 +34,21 @@ var (
 
 type txCtxKey struct{}
 
-// Querier returns the active pgx.Tx from ctx if present, otherwise the underlying pool.
-func (d *DB) Querier(ctx context.Context) Querier {
+// QuerierFromCtx returns the active pgx.Tx injected into ctx by WithinTx /
+// WithinReadOnlyTx if present, otherwise falls back to pool.
+// Used by L1 storage stores that hold a *pgxpool.Pool directly.
+func QuerierFromCtx(ctx context.Context, pool *pgxpool.Pool) Querier {
 	if ctx != nil {
 		if tx, ok := ctx.Value(txCtxKey{}).(pgx.Tx); ok && tx != nil {
 			return tx
 		}
 	}
-	return d.pool
+	return pool
+}
+
+// Querier returns the active pgx.Tx from ctx if present, otherwise the underlying pool.
+func (d *DB) Querier(ctx context.Context) Querier {
+	return QuerierFromCtx(ctx, d.pool)
 }
 
 // InTx reports whether ctx currently carries an active database transaction.
