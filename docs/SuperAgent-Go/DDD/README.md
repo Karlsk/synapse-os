@@ -139,7 +139,7 @@ flowchart TD
 | 篇号 | PR | Spec 文档 | 目标 Go 包 | 预估 | 对应 Epic 归档 | 状态 |
 |:---:|:---:|---|---|:---:|---|:---:|
 | 05 | `SA-05` | [L1/spec_05_core_domain_platform_assets_contracts.md](./L1/spec_05_core_domain_platform_assets_contracts.md) | `internal/core/{model,store,spi}`（平台/资产/成本/通知：19 Store + 平台 SPI） | 1.5d | [_epic/L1/spec_01](./_epic/L1/spec_01_core_tenant_crypto_egress.md) | `已实施` |
-| 06 | `SA-06` | [L1/spec_06_core_domain_runtime_agent_task_contracts.md](./L1/spec_06_core_domain_runtime_agent_task_contracts.md) | `internal/core/{model,store,spi}`（运行/Agent/Task/IM/编排：19 Store + 运行 SPI） | 1.5d | [_epic/L1/spec_01](./_epic/L1/spec_01_core_tenant_crypto_egress.md) | `draft` |
+| 06 | `SA-06` | [L1/spec_06_core_domain_runtime_agent_task_contracts.md](./L1/spec_06_core_domain_runtime_agent_task_contracts.md) | `internal/core/{model,store,spi}`（运行/Agent/Task/IM/编排：19 Store + 运行 SPI） | 1.5d | [_epic/L1/spec_01](./_epic/L1/spec_01_core_tenant_crypto_egress.md) | `已实施` |
 | 07 | `SA-07` | [L1/spec_07_pg_storage_platform_providers.md](./L1/spec_07_pg_storage_platform_providers.md) | `internal/storage/postgres`（`00001`–`00002`：10 表 / 9 Store + `guard_test.go`） | 2.0d | [_epic/L1/spec_02](./_epic/L1/spec_02_storage_postgres_migrations.md) | `draft` |
 | 08 | `SA-08` | [L1/spec_08_pg_storage_assets_cost.md](./L1/spec_08_pg_storage_assets_cost.md) | `internal/storage/postgres`（`00003`：13 表 / 9 Store） | 1.5d | [_epic/L1/spec_02](./_epic/L1/spec_02_storage_postgres_migrations.md) | `draft` |
 | 09 | `SA-09` | [L1/spec_09_pg_storage_agent_task.md](./L1/spec_09_pg_storage_agent_task.md) | `internal/storage/postgres`（`00004`–`00005`：17 表 / 14 Store） | 2.0d | [_epic/L1/spec_02](./_epic/L1/spec_02_storage_postgres_migrations.md) | `draft` |
