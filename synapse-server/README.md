@@ -74,8 +74,14 @@ go test -race ./...
 # 面向本地 PostgreSQL 17 运行完整集成测试（使用独立临时 Schema，可并发）
 # 在仓库根目录启动本地 PG17：POSTGRES_PORT=15432 docker compose -f docker-compose.dev.yml up -d --wait
 TEST_POSTGRES_DSN="postgres://synapse:synapse@127.0.0.1:15432/synapse?sslmode=disable&TimeZone=UTC" \
-  go test -race -cover ./internal/infra/db/...
+  go test -race -cover ./internal/infra/db/... ./internal/storage/postgres/...
 ```
+
+### PostgreSQL 17 迁移与多租户守卫规范（`internal/storage/postgres`）
+
+- **只进不退（严禁修改已合入迁移脚本）**：`internal/storage/postgres/migrations/<5位序号>_<snake_case>.sql` 一经合入 `main` 严禁原地修改或删除，任何 Schema 变更必须追加新编号脚本；`-- +goose Up` 严禁出现 `DROP TABLE` 与物理外键（由 `db.ValidateMigrations` 与 `internal/storage/postgres/guard_test.go` 双重拦截）。
+- **静态 SQL + Go AST 多租户守卫**：`go test -race ./internal/storage/postgres -run Test.*Guard` 零外部依赖运行，强制所有非全局表（除 `company`/`user_session`）以 `company_id VARCHAR(64) NOT NULL` 为主键/唯一约束/索引首列，且所有租户 Store 导出方法必须调用 `s.company(ctx)` 并在每条 SQL 中包含 `company_id`。
+- **本地真库联调**：设置 `TEST_POSTGRES_DSN` 后，`db.NewTestSchemaDB` 为每个测试自动创建并清理独立临时 Schema（未设 DSN 时自动 `t.Skip`，保证离线 `go test ./...` 秒级全绿）。
 
 ### `AdvisoryLock` 使用规范（零 Redis 互斥锁）
 
