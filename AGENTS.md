@@ -230,5 +230,5 @@ synapse-os/
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
-shell commands, and other important information, read [specs/006-sa06-core-domain-runtime-agent-task/plan.md](specs/006-sa06-core-domain-runtime-agent-task/plan.md)
+shell commands, and other important information, read [specs/007-sa07-pg-storage-platform-providers/plan.md](specs/007-sa07-pg-storage-platform-providers/plan.md)
 <!-- SPECKIT END -->

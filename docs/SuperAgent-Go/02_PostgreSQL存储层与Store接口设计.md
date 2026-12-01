@@ -196,16 +196,16 @@ CREATE INDEX idx_task_status  ON task (company_id, status);
 
 ## 4. 版本化 Schema 迁移流水线 (`goose`)
 
-所有表结构演进均通过 `internal/storage/postgres/migrations/` 中的编号 SQL 文件管理，并由 `//go:embed` 内嵌进二进制：
+所有表结构演进均通过 `internal/storage/postgres/migrations/` 中的编号 SQL 文件管理，并由 `//go:embed`（`postgres.MigrationsFS`）内嵌进二进制，执行层统一委托给 L0 `internal/infra/db`（`db.MigrateUp` / `db.MigrateDownOne` / `db.MigrateVersion`，内置咨询锁防并发迁移竞争与 `-- +goose Up` 禁 `DROP TABLE` 静态硬校验）：
 
 ```text
 internal/storage/postgres/migrations/
-├── 00001_init_tenant_and_auth.sql      # company, user_session, app_user, user_manager, user_team
-├── 00002_init_agent_and_chat.sql       # agent*, chat_session, chat_message, agent_event, agent_log
-├── 00003_init_task_and_automation.sql  # task*, automation, automation_run
-├── 00004_init_superagent_and_inbox.sql # superagent_*, inbox_*, event_source, notice
-├── 00005_init_assets_and_platform.sql  # project*, work_file*, file_*, skill*, connector*, model_provider*, system_setting
-└── 00006_init_usage_and_timing.sql     # token_usage, turn_timing
+├── 00001_platform_core.sql          # [SA-07] company, user_session, app_user, user_manager, user_team, system_setting (6表)
+├── 00002_providers_connectors.sql   # [SA-07] connector, connector_credential, model_provider, provider_credential (4表)
+├── 00003_assets_cost.sql            # [SA-08] project*, work_file*, file_*, skill*, task_model_choice, token_usage, turn_timing (13表)
+├── 00004_agent_chat_memory.sql      # [SA-09] agent*, chat_session, chat_message, agent_event (9表)
+├── 00005_task_automation.sql        # [SA-09] task*, automation, automation_run (8表)
+└── 00006_event_orchestrator.sql     # [SA-10] superagent_*, inbox_*, event_source, notice (7表)
 ```
 
 - **启动行为**：配置 `storage.auto_migrate = true`（默认开启，也可由运维通过 `synapse-server migrate` 独立执行）时，服务启动在进入 HTTP 监听前自动按顺序执行未应用的迁移脚本，记录在 `goose_db_version` 表中；**永远向前演进、零破坏性删表**。
