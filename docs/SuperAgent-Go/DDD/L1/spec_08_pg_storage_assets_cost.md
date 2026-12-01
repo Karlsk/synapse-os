@@ -337,7 +337,7 @@ var (
 |---|---|---|---|---|
 | 1 | `ProjectStore` (`project`, `project_member`) | `REPLACE INTO` (`MysqlProjectStore.java:L46,L51`, `AbstractJdbcProjectStore.java:L62-L68`) | `Save`: `INSERT INTO project (...) ON CONFLICT (company_id, id) DO UPDATE SET name=..., description=..., owner=..., status=..., updated_at=..., archived_at=...`；`SaveMember`: `INSERT INTO project_member (...) ON CONFLICT (company_id, project_id, username) DO UPDATE SET added_by=..., active=..., updated_at=...` | `List`: `ORDER BY updated_at DESC`；`Members`: `WHERE company_id=$1 AND project_id=$2 AND active=TRUE ORDER BY created_at ASC`；`ProjectsOf`: `WHERE company_id=$1 AND username=$2 AND active=TRUE` |
 | 2 | `ProjectItemStore` (`project_item`) | `REPLACE INTO` (`AbstractJdbcProjectItemStore.java:L29-L56`, `MysqlProjectItemStore.java`) | `Assign`: `INSERT INTO project_item (company_id, kind, item_id, project_id, updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (company_id, kind, item_id) DO UPDATE SET project_id=EXCLUDED.project_id, updated_at=EXCLUDED.updated_at`；`Unassign`: `DELETE FROM project_item WHERE company_id=$1 AND kind=$2 AND item_id=$3` | `Items`: `WHERE company_id=$1 AND project_id=$2 AND kind=$3 ORDER BY updated_at DESC` |
-| 3 | `WorkFileStore` (`work_file`, `work_file_ref`) | `REPLACE INTO` + 查后插 (`AbstractJdbcWorkFileStore.java:L56-L130`, `MysqlWorkFileStore.java:L60`) | `Save`: `INSERT INTO work_file (...) ON CONFLICT (company_id, id) DO UPDATE SET name=..., kind=..., mime_type=..., size=..., storage=..., location=..., owner=..., agent_id=..., task_id=..., origin=..., deleted=..., updated_at=..., tags=..., tag_state=...`；`Link`: **`INSERT INTO work_file_ref (company_id, file_id, session_id, message_id, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (company_id, file_id, message_id) DO NOTHING`**（原子幂等，保留首次位置） | `ListFor`: `deleted=FALSE AND (owner=$2 OR agent_id = ANY($3::text[])) ORDER BY updated_at DESC`；`Untagged`: `deleted=FALSE AND tag_state='' ORDER BY created_at ASC LIMIT $2`（`limit < 1` 钳为 `1`）；`Messages`: 空 `fileIDs` 直接返空 map，否则 `file_id = ANY($2::text[]) ORDER BY created_at ASC`；`CountByStorage`: `deleted=FALSE GROUP BY storage` |
+| 3 | `WorkFileStore` (`work_file`, `work_file_ref`) | `REPLACE INTO` + 查后插 (`AbstractJdbcWorkFileStore.java:L56-L130`, `MysqlWorkFileStore.java:L60`) | `Save`: `INSERT INTO work_file (...) ON CONFLICT (company_id, id) DO UPDATE SET name=..., kind=..., mime_type=..., size=..., storage=..., location=..., owner=..., agent_id=..., task_id=..., origin=..., deleted=..., updated_at=..., tags=..., tag_state=...`；`Link`: **`INSERT INTO work_file_ref (company_id, file_id, session_id, message_id, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (company_id, file_id, message_id) DO NOTHING`**（原子幂等，保留首次位置） | `ListFor`: `deleted=FALSE AND (($2 <> '' AND owner=$2) OR agent_id = ANY($3::text[])) ORDER BY updated_at DESC`（`owner == ""` 时仅按 `agentIDs` 过滤，对齐 Java `WorkFileStore.java:L20-L21`；两者皆空时先校验租户再短路返空切片）；`Untagged`: `deleted=FALSE AND tag_state='' ORDER BY created_at ASC LIMIT $2`（`limit < 1` 钳为 `1`）；`Messages`: 空 `fileIDs` 直接返空 map，否则 `file_id = ANY($2::text[]) ORDER BY created_at ASC`；`CountByStorage`: `deleted=FALSE GROUP BY storage` |
 | 4 | `FileFolderStore` (`file_folder`, `file_placement`) | `REPLACE INTO` (`MysqlFileFolderStore.java:L46,L51`, `AbstractJdbcFileFolderStore.java:L50-L73`) | `Save`: `INSERT INTO file_folder (...) ON CONFLICT (company_id, id) DO UPDATE SET owner=..., name=..., parent_id=..., deleted=..., updated_at=...`；`Place`: `INSERT INTO file_placement (...) ON CONFLICT (company_id, owner, file_id) DO UPDATE SET folder_id=..., placed_by=..., updated_at=...` | `Find`/`List`/`Owners`: 均过滤 **`deleted = FALSE`**；`List`: `ORDER BY name ASC`；`Owners`: `SELECT DISTINCT owner`；`Placements`: `WHERE company_id=$1 AND owner=$2` |
 | 5 | `SkillStore` (`skill`, `skill_binding`) | `ON DUPLICATE KEY` (`MysqlSkillStore.java:L57-L66`, `AbstractJdbcSkillStore.java:L54-L70`) | `Save`: `INSERT INTO skill (...) ON CONFLICT (company_id, id) DO UPDATE SET name=..., description=..., category=..., content=..., space=..., enabled=..., deleted=..., updated_by=..., updated_at=...`；`Bind`: `INSERT INTO skill_binding (company_id, owner_type, owner_id, skill_ids, updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (company_id, owner_type, owner_id) DO UPDATE SET skill_ids=EXCLUDED.skill_ids, updated_at=EXCLUDED.updated_at` | `List`: `ORDER BY name ASC`（含软删，由上层按权限/可见性过滤）；`Binding`: 无行返 `(nil, false, nil)`，空串行返 `([]string{}, true, nil)` |
 | 6 | `SkillDeletionStore` (`skill_deletion`) | `REPLACE INTO` (`MysqlSkillDeletionStore.java:L36`, `AbstractJdbcSkillDeletionStore.java:L50`) | `Save`: `INSERT INTO skill_deletion (...) ON CONFLICT (company_id, id) DO UPDATE SET skill_id=..., skill_name=..., agent_id=..., requester=..., session_id=..., message_id=..., status=..., updated_at=...` | `ForAgent`: `WHERE company_id=$1 AND agent_id=$2 ORDER BY created_at DESC` |
@@ -371,10 +371,14 @@ func (s *workFileStore) Link(ctx context.Context, fileID, sessionID, messageID s
 }
 
 // ListFor 利用 PG17 数组参数 ANY($3::text[])：即使 agentIDs 为空切片，ANY('{}'::text[]) 也自然求值 false，无需动态拼接占位符。
+// 对齐 Java WorkFileStore.java:L20-L21：owner 为空串（对应 Java null）时仅按 agentIDs 过滤，不误匹配 owner='' 行；两者皆空时直接返空切片。
 func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []string) ([]model.WorkFile, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if owner == "" && len(agentIDs) == 0 {
+		return []model.WorkFile{}, nil
 	}
 	if agentIDs == nil {
 		agentIDs = []string{}
@@ -385,7 +389,7 @@ func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []st
 		  FROM work_file
 		 WHERE company_id = $1
 		   AND deleted = FALSE
-		   AND (owner = $2 OR agent_id = ANY($3::text[]))
+		   AND (($2 <> '' AND owner = $2) OR agent_id = ANY($3::text[]))
 		 ORDER BY updated_at DESC`,
 		cid, owner, agentIDs,
 	)

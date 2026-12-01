@@ -230,5 +230,5 @@ synapse-os/
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
-shell commands, and other important information, read [specs/007-sa07-pg-storage-platform-providers/plan.md](specs/007-sa07-pg-storage-platform-providers/plan.md)
+shell commands, and other important information, read [specs/008-sa08-pg-storage-assets-cost/plan.md](specs/008-sa08-pg-storage-assets-cost/plan.md)
 <!-- SPECKIT END -->
