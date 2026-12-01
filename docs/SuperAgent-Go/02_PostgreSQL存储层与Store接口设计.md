@@ -202,7 +202,7 @@ CREATE INDEX idx_task_status  ON task (company_id, status);
 internal/storage/postgres/migrations/
 ├── 00001_platform_core.sql          # [SA-07] company, user_session, app_user, user_manager, user_team, system_setting (6表)
 ├── 00002_providers_connectors.sql   # [SA-07] connector, connector_credential, model_provider, provider_credential (4表)
-├── 00003_assets_cost.sql            # [SA-08] project*, work_file*, file_*, skill*, task_model_choice, token_usage, turn_timing (13表)
+├── 00003_assets_cost.sql            # [SA-08] project, project_member, project_item, work_file, work_file_ref, file_folder, file_placement, skill, skill_binding, skill_deletion, task_model_choice, token_usage, turn_timing (13表)
 ├── 00004_agent_chat_memory.sql      # [SA-09] agent*, chat_session, chat_message, agent_event (9表)
 ├── 00005_task_automation.sql        # [SA-09] task*, automation, automation_run (8表)
 └── 00006_event_orchestrator.sql     # [SA-10] superagent_*, inbox_*, event_source, notice (7表)
