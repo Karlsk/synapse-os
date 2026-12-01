@@ -38,7 +38,7 @@ var (
 	guardCreateIdxRe = regexp.MustCompile(`(?i)CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_]+)\s+ON\s+([a-z0-9_]+)\s*\(([^)]+)\)`)
 	guardPKRe        = regexp.MustCompile(`(?i)PRIMARY\s+KEY\s*\(([^)]+)\)`)
 	guardUniqueRe    = regexp.MustCompile(`(?i)CONSTRAINT\s+([a-z0-9_]+)\s+UNIQUE\s*\(([^)]+)\)`)
-	guardSQLVerbRe   = regexp.MustCompile(`(?i)\b(SELECT\s+.+\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[a-z0-9_]+\s+SET\b|DELETE\s+FROM\b)`)
+	guardSQLVerbRe   = regexp.MustCompile(`(?is)\b(SELECT\s+.+?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[a-z0-9_]+\s+SET\b|DELETE\s+FROM\b)`)
 	guardSpaceRe     = regexp.MustCompile(`\s+`)
 )
 
@@ -163,14 +163,13 @@ func TestStoreMethodTenantGuard(t *testing.T) {
 
 		for _, decl := range fileAST.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || !fn.Name.IsExported() || fn.Body == nil {
+			if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || fn.Body == nil {
 				continue
 			}
 			recvName := receiverTypeName(fn.Recv.List[0].Type)
 			if !strings.HasSuffix(recvName, "Store") || globalStoreReceivers[recvName] {
 				continue
 			}
-			checkedTenantMethods++
 
 			hasCompanyCall := false
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -195,9 +194,12 @@ func TestStoreMethodTenantGuard(t *testing.T) {
 				return true
 			})
 
-			if !hasCompanyCall {
-				t.Errorf("%s: tenant store method (%s).%s MUST call s.company(ctx) or tenant.Require(ctx)",
-					file, recvName, fn.Name.Name)
+			if fn.Name.IsExported() {
+				checkedTenantMethods++
+				if !hasCompanyCall {
+					t.Errorf("%s: tenant store method (%s).%s MUST call s.company(ctx) or tenant.Require(ctx)",
+						file, recvName, fn.Name.Name)
+				}
 			}
 		}
 	}
@@ -245,6 +247,11 @@ func TestHelpersFormattingAndDefaults(t *testing.T) {
 	}
 	if utcPtr(nil) != nil {
 		t.Fatalf("utcPtr(nil) should be nil")
+	}
+	// Guard regression: multiline SELECT ... FROM MUST match guardSQLVerbRe.
+	multilineSQL := "\n\t\tSELECT id, name\n\t\t  FROM app_user\n\t\t WHERE id = $1"
+	if !guardSQLVerbRe.MatchString(multilineSQL) {
+		t.Fatalf("guardSQLVerbRe failed to match multiline SELECT statement")
 	}
 }
 

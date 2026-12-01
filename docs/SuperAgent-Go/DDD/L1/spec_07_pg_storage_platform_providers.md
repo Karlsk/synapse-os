@@ -1,6 +1,6 @@
 # spec 07 | L1 PG 存储（一）— 平台核心、供应商连接器与多租户守卫
 
-- **状态**：`冻结待实施`
+- **状态**：`已实施（commit 2266d0e）`
 - **篇号顺序**：07（L1 PostgreSQL 17 存储层首篇，奠定 `internal/storage/postgres` 迁移嵌入、公共读写基类与静态/运行时多租户守卫）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` §3 看板中的 `SA-07`
 - **预估工作量**：`2 人天`
