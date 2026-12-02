@@ -610,19 +610,22 @@ func (s *agentLogStore) List(ctx context.Context, agentID, category string, limi
 	return out, nil
 }
 
-// Prune deletes logs older than before and enforces keepPerAgent per agent in a single
-// tenant-scoped PG17 ROW_NUMBER() window query (zero N+1 loops).
+// Prune deletes logs older than before (when before is non-zero) and enforces
+// keepPerAgent per agent in a single tenant-scoped PG17 ROW_NUMBER() window
+// query (zero N+1 loops).
 func (s *agentLogStore) Prune(ctx context.Context, before time.Time, keepPerAgent int) error {
 	cid, err := s.company(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.q(ctx).Exec(ctx, `
-		DELETE FROM agent_log
-		 WHERE company_id = $1 AND at_time < $2`,
-		cid, utc(before),
-	); err != nil {
-		return db.MapError("agent_log.prune_time", err)
+	if !before.IsZero() {
+		if _, err := s.q(ctx).Exec(ctx, `
+			DELETE FROM agent_log
+			 WHERE company_id = $1 AND at_time < $2`,
+			cid, utcExact(before),
+		); err != nil {
+			return db.MapError("agent_log.prune_time", err)
+		}
 	}
 	if keepPerAgent <= 0 {
 		return nil

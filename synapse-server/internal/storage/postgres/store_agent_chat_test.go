@@ -349,6 +349,19 @@ func TestAgentLogStoreWindowedPruneAndIsolation(t *testing.T) {
 		t.Fatalf("beta a1 after acme Prune = (%d rows, %v), want 5 untouched", len(betaAfter), err)
 	}
 
+	// Zero `before` MUST skip time-cutoff deletion (never defaulting to time.Now()) and only apply keepPerAgent.
+	if err := logs.Prune(acme, time.Time{}, 2); err != nil {
+		t.Fatalf("Prune(acme, zero, 2): %v", err)
+	}
+	a1ZeroCutoff, err := logs.List(acme, "a1", "", 20)
+	if err != nil || len(a1ZeroCutoff) != 2 || a1ZeroCutoff[0].ID != "a1-4" || a1ZeroCutoff[1].ID != "a1-3" {
+		t.Fatalf("acme a1 after zero-before Prune = (%+v, %v), want [a1-4, a1-3]", a1ZeroCutoff, err)
+	}
+	a2ZeroCutoff, err := logs.List(acme, "a2", "", 20)
+	if err != nil || len(a2ZeroCutoff) != 2 || a2ZeroCutoff[0].ID != "a2-3" || a2ZeroCutoff[1].ID != "a2-2" {
+		t.Fatalf("acme a2 after zero-before Prune = (%+v, %v), want [a2-3, a2-2]", a2ZeroCutoff, err)
+	}
+
 	// DeleteAgent in acme does not touch beta.
 	if err := logs.DeleteAgent(acme, "a1"); err != nil {
 		t.Fatalf("DeleteAgent(acme, a1): %v", err)
