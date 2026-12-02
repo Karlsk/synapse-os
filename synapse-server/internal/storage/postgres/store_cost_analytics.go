@@ -169,7 +169,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 			  FROM token_usage
 			 WHERE company_id = $1 AND at >= $2 AND at < $3
 			 ORDER BY at ASC`,
-			cid, utc(from), utc(to),
+			cid, utcExact(from), utcExact(to),
 		)
 	} else {
 		rows, err = s.q(ctx).Query(ctx, `
@@ -179,7 +179,7 @@ func (s *usageStore) Between(ctx context.Context, userID string, from, to time.T
 			  FROM token_usage
 			 WHERE company_id = $1 AND at >= $2 AND at < $3 AND user_name = $4
 			 ORDER BY at ASC`,
-			cid, utc(from), utc(to), userID,
+			cid, utcExact(from), utcExact(to), userID,
 		)
 	}
 	if err != nil {

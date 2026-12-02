@@ -175,6 +175,11 @@ func TestTaskModelChoiceUsageAndTurnTimingStores(t *testing.T) {
 	if err != nil || len(adaWindow) != 2 || adaWindow[0].ID != "u1" || adaWindow[1].ID != "u2" {
 		t.Fatalf("Between('ada', [t0, t0+3m)) = (%+v, %v), want [u1, u2]", adaWindow, err)
 	}
+	// Zero lower-bound `from` must NOT silently default to time.Now().
+	unboundedStart, err := usage.Between(acme, "", time.Time{}, t0.Add(3*time.Minute))
+	if err != nil || len(unboundedStart) != 3 || unboundedStart[0].ID != "u1" || unboundedStart[2].ID != "u3" {
+		t.Fatalf("Between('', [zero, t0+3m)) = (%+v, %v), want [u1, u2, u3]", unboundedStart, err)
+	}
 	if got, err := usage.Between(beta, "", t0, t0.Add(time.Hour)); err != nil || len(got) != 0 {
 		t.Fatalf("beta Between = (%+v, %v), want empty", got, err)
 	}

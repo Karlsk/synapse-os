@@ -30,9 +30,20 @@ func (b *baseStore) company(ctx context.Context) (string, error) {
 
 // utc normalizes t to UTC millisecond precision (matching PG17 TIMESTAMPTZ
 // and legacy DATETIME(3)), defaulting zero timestamps to current UTC time.
+// Use utc only for write timestamps (created_at/updated_at); for query filter
+// bounds or prune cutoffs, use utcExact so a zero time never becomes time.Now().
 func utc(t time.Time) time.Time {
 	if t.IsZero() {
 		return time.Now().UTC().Truncate(time.Millisecond)
+	}
+	return t.UTC().Truncate(time.Millisecond)
+}
+
+// utcExact normalizes t to UTC millisecond precision while preserving zero values,
+// preventing query/prune lower-bound filters from silently turning into time.Now().
+func utcExact(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Time{}
 	}
 	return t.UTC().Truncate(time.Millisecond)
 }

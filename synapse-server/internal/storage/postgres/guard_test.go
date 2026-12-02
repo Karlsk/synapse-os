@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Karlsk/synapse-os/internal/core/tenant"
 )
@@ -247,6 +248,9 @@ func TestHelpersFormattingAndDefaults(t *testing.T) {
 	}
 	if utcPtr(nil) != nil {
 		t.Fatalf("utcPtr(nil) should be nil")
+	}
+	if !utcExact(time.Time{}).IsZero() {
+		t.Fatalf("utcExact(zero) must preserve zero time")
 	}
 	// Guard regression: multiline SELECT ... FROM MUST match guardSQLVerbRe.
 	multilineSQL := "\n\t\tSELECT id, name\n\t\t  FROM app_user\n\t\t WHERE id = $1"
