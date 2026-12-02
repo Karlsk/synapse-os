@@ -153,7 +153,7 @@ type Automation struct {
 	Enabled      bool
 	Source       string // manual | chat
 	Owner        string
-	APITokenHash string
+	APITokenHash string `json:"-"`
 	NextRunAt    *time.Time
 	LastRunAt    *time.Time
 	LastTaskID   string

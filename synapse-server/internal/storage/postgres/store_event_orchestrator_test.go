@@ -409,6 +409,17 @@ func TestInboxEventTodoSourceAndNoticeStores(t *testing.T) {
 	}
 	if gotByID, err := notices.Find(acme, "n1"); err != nil || gotByID == nil || gotByID.Kind != model.NoticeKindDone {
 		t.Fatalf("notices.Find(n1) = (%+v, %v)", gotByID, err)
+	} else {
+		// Same ID + same (owner, notice_key) state transition (Find -> mutate State -> Save)
+		// must succeed via PG17 arbiter index without tripping notice_pkey.
+		gotByID.State = model.NoticeStateDone
+		gotByID.UpdatedAt = t0.Add(2 * time.Minute)
+		if err := notices.Save(acme, *gotByID); err != nil {
+			t.Fatalf("notices.Save(same ID state transition): %v", err)
+		}
+		if gotAfter, err := notices.Find(acme, "n1"); err != nil || gotAfter == nil || gotAfter.State != model.NoticeStateDone {
+			t.Fatalf("notices.Find(n1 after DONE) = (%+v, %v)", gotAfter, err)
+		}
 	}
 	nList, err := notices.List(acme, "ada", 0)
 	if err != nil || len(nList) != 1 || nList[0].ID != "n1" {

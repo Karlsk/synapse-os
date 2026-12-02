@@ -32,6 +32,16 @@ var globalStoreReceivers = map[string]bool{
 	"sessionStore": true,
 }
 
+// forbiddenDeprecatedColumns locks V1 schema purification so removed legacy columns
+// can never creep back into migrations.
+var forbiddenDeprecatedColumns = map[string][]string{
+	"agent":            {"character_key", "tier"},
+	"task":             {"tier"},
+	"automation":       {"tier"},
+	"superagent_state": {"tracked_json"},
+	"event_source":     {"secret_cipher", "vip_names", "urgent_keywords", "status", "last_error", "secretary_agent_id"},
+}
+
 var (
 	guardGooseUpRe   = regexp.MustCompile(`(?i)^\s*--\s*\+goose\s+up\b`)
 	guardGooseDownRe = regexp.MustCompile(`(?i)^\s*--\s*\+goose\s+down\b`)
@@ -96,6 +106,11 @@ func TestMigrationTenantScopeGuard(t *testing.T) {
 			normBody := strings.ToLower(guardSpaceRe.ReplaceAllString(tbl.body, " "))
 			if !strings.Contains(normBody, "company_id varchar(64) not null") {
 				t.Errorf("%s: tenant table %q missing 'company_id VARCHAR(64) NOT NULL'", e.Name(), tbl.name)
+			}
+			for _, badCol := range forbiddenDeprecatedColumns[tbl.name] {
+				if regexp.MustCompile(`\b` + badCol + `\b`).MatchString(normBody) {
+					t.Errorf("%s: table %q contains forbidden V1-purged legacy column %q", e.Name(), tbl.name, badCol)
+				}
 			}
 
 			pkMatch := guardPKRe.FindStringSubmatch(tbl.body)

@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -103,7 +104,7 @@ type ProviderCredential struct {
 	ProviderKey string
 	Label       string
 	BaseURL     string
-	KeyCipher   string // SecretCipher v2:<companyID>:... ciphertext
+	KeyCipher   string `json:"-"` // SecretCipher v2:<companyID>:... ciphertext
 	Bearer      bool
 	Priority    int
 	Enabled     bool
@@ -122,7 +123,7 @@ type ProviderCredential struct {
 type RunCredential struct {
 	ID      string
 	BaseURL string
-	APIKey  string
+	APIKey  string `json:"-"`
 	Bearer  bool
 }
 
@@ -134,6 +135,16 @@ func (r RunCredential) String() string {
 // GoString redacts APIKey so %#v never leaks tenant secrets.
 func (r RunCredential) GoString() string {
 	return r.String()
+}
+
+// LogValue redacts APIKey for structured slog handlers (both Text and JSON).
+func (r RunCredential) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("id", r.ID),
+		slog.String("base_url", r.BaseURL),
+		slog.Bool("bearer", r.Bearer),
+		slog.String("api_key", "<redacted>"),
+	)
 }
 
 // ConnectorKind classifies external connector types.
@@ -182,10 +193,10 @@ const ConnectorCredentialCompanyOwner = ""
 type ConnectorCredential struct {
 	ConnectorID   string
 	Owner         string // "" for company-shared credential, otherwise app_user.id
-	SecretCipher  string
+	SecretCipher  string `json:"-"`
 	AccountLabel  string
 	UpdatedAt     time.Time
-	RefreshCipher string
+	RefreshCipher string `json:"-"`
 	ExpiresAt     *time.Time
 }
 

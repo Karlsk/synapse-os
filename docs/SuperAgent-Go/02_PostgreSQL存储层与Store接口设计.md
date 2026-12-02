@@ -122,7 +122,7 @@ CREATE TABLE agent_event (
     created_at TIMESTAMPTZ  NOT NULL,
     PRIMARY KEY (company_id, id)
 );
-CREATE INDEX idx_event_session ON agent_event (company_id, session_id, created_at, seq, id);
+CREATE INDEX idx_agent_event_session ON agent_event (company_id, session_id, created_at, seq, id);
 
 -- superagent_state：移除废弃 tracked_json，plan_json 使用 JSONB
 CREATE TABLE superagent_state (

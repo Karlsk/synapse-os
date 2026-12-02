@@ -1,6 +1,6 @@
 # spec 10 | L1 PG 存储（四）— 事件源、收件箱、SuperAgent 编排与全量 47 表 38 Store 装配收口
 
-- **状态**：`冻结待实施`
+- **状态**：`已实施（commit 5d815ca）`
 - **篇号顺序**：10（L1 PostgreSQL 17 存储层收官篇，交付最后 1 个迁移文件 7 张表 + 6 个 Store + 全量 38 Store 聚合工厂 + 47 表端到端 `goose up/down` 验收测试）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` §3 看板中的 `SA-10`
 - **预估工作量**：`1.5 人天`

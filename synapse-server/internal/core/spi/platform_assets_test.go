@@ -1,7 +1,11 @@
 package spi_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,6 +40,47 @@ func TestResolvedEndpointToRunCredentialAndFileStorageAlias(t *testing.T) {
 	}
 	if strings.Contains(rc.String(), ep.APIKey) {
 		t.Fatalf("RunCredential.String() leaked APIKey: %s", rc.String())
+	}
+
+	// ResolvedEndpoint and Credentials MUST redact secrets across fmt, slog JSON, and json.Marshal.
+	for i, out := range []string{
+		ep.String(), ep.GoString(), fmt.Sprintf("%v", *ep), fmt.Sprintf("%+v", *ep), fmt.Sprintf("%#v", *ep),
+	} {
+		if strings.Contains(out, ep.APIKey) || !strings.Contains(out, "<redacted>") {
+			t.Fatalf("ResolvedEndpoint format #%d leaked or unredacted: %s", i, out)
+		}
+	}
+	var epLog bytes.Buffer
+	slog.New(slog.NewJSONHandler(&epLog, nil)).Info("resolved", "ep", *ep)
+	if strings.Contains(epLog.String(), ep.APIKey) || !strings.Contains(epLog.String(), "<redacted>") {
+		t.Fatalf("ResolvedEndpoint slog JSON leaked: %s", epLog.String())
+	}
+	if b, err := json.Marshal(ep); err != nil || strings.Contains(string(b), ep.APIKey) {
+		t.Fatalf("ResolvedEndpoint json.Marshal leaked: %s (err=%v)", string(b), err)
+	}
+
+	authCreds := spi.Credentials{
+		Kind:     "local",
+		Org:      "acme",
+		Username: "ada",
+		Password: "super-secret-password-999",
+		Token:    "oidc-secret-token-888",
+	}
+	for i, out := range []string{
+		authCreds.String(), authCreds.GoString(),
+		fmt.Sprintf("%v", authCreds), fmt.Sprintf("%+v", authCreds), fmt.Sprintf("%#v", authCreds),
+	} {
+		if strings.Contains(out, authCreds.Password) || strings.Contains(out, authCreds.Token) || !strings.Contains(out, "<redacted>") {
+			t.Fatalf("Credentials format #%d leaked or unredacted: %s", i, out)
+		}
+	}
+	var authLog bytes.Buffer
+	slog.New(slog.NewJSONHandler(&authLog, nil)).Info("login", "creds", authCreds)
+	if strings.Contains(authLog.String(), authCreds.Password) || strings.Contains(authLog.String(), authCreds.Token) {
+		t.Fatalf("Credentials slog JSON leaked: %s", authLog.String())
+	}
+	if b, err := json.Marshal(authCreds); err != nil || strings.Contains(string(b), authCreds.Password) || strings.Contains(string(b), authCreds.Token) {
+		t.Fatalf("Credentials json.Marshal leaked: %s (err=%v)", string(b), err)
 	}
 
 	// Compile-time equivalence check between FileStorage and FileStore

@@ -16,7 +16,7 @@ type Company struct {
 	ID              string
 	Name            string
 	Enabled         bool
-	DataKeyCipher   string // v1:<sealedDEK>, empty until lazy initialization
+	DataKeyCipher   string `json:"-"` // v1:<sealedDEK>, empty until lazy initialization
 	MaxUsers        *int   // nil inherits global default, 0 means unlimited
 	MaxRunningTasks *int
 	MonthlyTokens   *int64
@@ -60,7 +60,7 @@ type User struct {
 	DisplayName        string
 	Roles              []string // bare role names (e.g. ["ADMIN"]; USER is implicit)
 	Enabled            bool
-	PasswordHash       string // Argon2id / bcrypt hash; never serialized to external DTOs
+	PasswordHash       string `json:"-"` // Argon2id / bcrypt hash; never serialized to external DTOs
 	Phone              string
 	ExternalID         string
 	Source             UserSource

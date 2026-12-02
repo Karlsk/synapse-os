@@ -1,7 +1,10 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -30,6 +33,38 @@ func TestRunCredentialRedactsAPIKeyAndProviderContracts(t *testing.T) {
 		}
 		if !strings.Contains(out, "apiKey=<redacted>") {
 			t.Fatalf("format #%d missing redaction marker: %s", i, out)
+		}
+	}
+
+	// Structured slog JSON handler and json.Marshal must never leak APIKey or secret fields.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	logger.Info("run", "cred", cred)
+	if strings.Contains(logBuf.String(), secret) || !strings.Contains(logBuf.String(), "<redacted>") {
+		t.Fatalf("slog JSONHandler leaked or failed to redact RunCredential: %s", logBuf.String())
+	}
+	rawJSON, err := json.Marshal(cred)
+	if err != nil {
+		t.Fatalf("json.Marshal(RunCredential): %v", err)
+	}
+	if strings.Contains(string(rawJSON), secret) {
+		t.Fatalf("json.Marshal(RunCredential) leaked APIKey: %s", string(rawJSON))
+	}
+
+	// Defense-in-depth: json:"-" tags on secret/ciphertext fields across core models.
+	for name, val := range map[string]any{
+		"Company":             Company{ID: "acme", DataKeyCipher: secret},
+		"User":                User{ID: "u1", PasswordHash: secret},
+		"ProviderCredential":  ProviderCredential{ID: "c1", KeyCipher: secret},
+		"ConnectorCredential": ConnectorCredential{ConnectorID: "feishu", SecretCipher: secret, RefreshCipher: secret},
+		"Automation":          Automation{ID: "auto1", APITokenHash: secret},
+	} {
+		b, err := json.Marshal(val)
+		if err != nil {
+			t.Fatalf("json.Marshal(%s): %v", name, err)
+		}
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("json.Marshal(%s) leaked secret field: %s", name, string(b))
 		}
 	}
 
