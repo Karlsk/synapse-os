@@ -9,12 +9,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Karlsk/synapse-os/internal/core/store"
 	"github.com/Karlsk/synapse-os/internal/core/tenant"
 )
 
@@ -129,12 +131,12 @@ func TestMigrationTenantScopeGuard(t *testing.T) {
 		}
 	}
 
-	// Baseline assertion for SA-07 (>= 10 tables; locked to exact 47 in SA-10).
-	if len(seenTables) < 10 {
-		t.Fatalf("expected at least 10 migrated tables, found %d", len(seenTables))
+	// Terminal SA-10 conservation lock: exact 47 tables (2 global + 45 tenant).
+	if len(seenTables) != 47 {
+		t.Fatalf("expected exact 47 migrated tables, found %d", len(seenTables))
 	}
-	if globalCount != 2 || tenantTables < 8 {
-		t.Fatalf("expected 2 global + >=8 tenant tables, got global=%d tenant=%d", globalCount, tenantTables)
+	if globalCount != 2 || tenantTables != 45 {
+		t.Fatalf("expected exact 2 global + 45 tenant tables, got global=%d tenant=%d", globalCount, tenantTables)
 	}
 }
 
@@ -148,6 +150,8 @@ func TestStoreMethodTenantGuard(t *testing.T) {
 
 	fset := token.NewFileSet()
 	checkedTenantMethods := 0
+	seenGlobalStores := make(map[string]bool)
+	seenTenantStores := make(map[string]bool)
 
 	for _, file := range matches {
 		if strings.HasSuffix(file, "_test.go") {
@@ -168,9 +172,14 @@ func TestStoreMethodTenantGuard(t *testing.T) {
 				continue
 			}
 			recvName := receiverTypeName(fn.Recv.List[0].Type)
-			if !strings.HasSuffix(recvName, "Store") || globalStoreReceivers[recvName] {
+			if !strings.HasSuffix(recvName, "Store") {
 				continue
 			}
+			if globalStoreReceivers[recvName] {
+				seenGlobalStores[recvName] = true
+				continue
+			}
+			seenTenantStores[recvName] = true
 
 			hasCompanyCall := false
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -205,8 +214,43 @@ func TestStoreMethodTenantGuard(t *testing.T) {
 		}
 	}
 
+	// Terminal SA-10 conservation lock: exact 38 stores (2 global + 36 tenant).
+	if len(seenGlobalStores) != 2 || len(seenTenantStores) != 36 {
+		t.Fatalf("expected exact 2 global + 36 tenant stores (38 total), got global=%d tenant=%d",
+			len(seenGlobalStores), len(seenTenantStores))
+	}
 	if checkedTenantMethods == 0 {
-		t.Fatalf("expected at least 1 tenant store exported method in store_*.go, checked 0")
+		t.Fatalf("expected exported tenant store methods in store_*.go, checked 0")
+	}
+}
+
+func TestStoresStructReflectionGuard(t *testing.T) {
+	t.Parallel()
+
+	stType := reflect.TypeOf(Stores{})
+	if stType.NumField() != 39 {
+		t.Fatalf("Stores has %d fields, want exact 39 (Tx + 38 stores)", stType.NumField())
+	}
+	txType := reflect.TypeOf((*store.TxManager)(nil)).Elem()
+	storeInterfaces := 0
+	for i := range stType.NumField() {
+		f := stType.Field(i)
+		if !f.IsExported() {
+			t.Errorf("Stores.%s must be exported", f.Name)
+		}
+		if f.Type.Kind() != reflect.Interface {
+			t.Errorf("Stores.%s has kind %s, want interface", f.Name, f.Type.Kind())
+		}
+		if f.Name == "Tx" {
+			if f.Type != txType {
+				t.Errorf("Stores.Tx type = %v, want store.TxManager", f.Type)
+			}
+			continue
+		}
+		storeInterfaces++
+	}
+	if storeInterfaces != 38 {
+		t.Fatalf("Stores declares %d store interface fields, want exact 38", storeInterfaces)
 	}
 }
 

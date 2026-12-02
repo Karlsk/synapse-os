@@ -1,6 +1,6 @@
 # 02. PostgreSQL 存储层与 Store 接口设计
 
-> 本文档定义 Go 版的抽象持久化端口（`internal/core/store`）、首期 **PostgreSQL 17** 实现架构、基于 V1 商业私有化范围精简与去债后的全量表设计（**40 张核心表** + `user_session` 服务端会话表）、`goose` 内嵌版本化迁移规范，以及未来扩展 MySQL 或独立分析库的平滑适配边界。
+> 本文档定义 Go 版的抽象持久化端口（`internal/core/store`）、首期 **PostgreSQL 17** 实现架构、基于 V1 商业私有化范围精简与去债后的全量表设计（**47 张表：2 全局 + 45 租户隔离，38 个 Store**）、`goose` 内嵌版本化迁移规范，以及未来扩展 MySQL 或独立分析库的平滑适配边界。
 
 ---
 
@@ -205,7 +205,7 @@ internal/storage/postgres/migrations/
 ├── 00003_assets_cost.sql            # [SA-08] project, project_member, project_item, work_file, work_file_ref, file_folder, file_placement, skill, skill_binding, skill_deletion, task_model_choice, token_usage, turn_timing (13表)
 ├── 00004_agent_chat_memory.sql      # [SA-09] agent, agent_member, agent_invite, agent_parent, agent_memory, agent_log, chat_session, chat_message, agent_event (9表)
 ├── 00005_task_automation.sql        # [SA-09] task, task_phase, task_run_state, task_agent, task_link, task_tag, automation, automation_run (8表)
-└── 00006_event_orchestrator.sql     # [SA-10] superagent_*, inbox_*, event_source, notice (7表)
+└── 00006_event_orchestrator.sql     # [SA-10] superagent_state, superagent_work, superagent_work_event, inbox_event, inbox_todo, event_source, notice (7表)
 ```
 
 - **启动行为**：配置 `storage.auto_migrate = true`（默认开启，也可由运维通过 `synapse-server migrate` 独立执行）时，服务启动在进入 HTTP 监听前自动按顺序执行未应用的迁移脚本，记录在 `goose_db_version` 表中；**永远向前演进、零破坏性删表**。
