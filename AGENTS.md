@@ -230,5 +230,5 @@ synapse-os/
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
-shell commands, and other important information, read [specs/009-sa09-pg-storage-agent-task/plan.md](specs/009-sa09-pg-storage-agent-task/plan.md)
+shell commands, and other important information, read [specs/010-sa10-pg-storage-event-orchestrator/plan.md](specs/010-sa10-pg-storage-event-orchestrator/plan.md)
 <!-- SPECKIT END -->
