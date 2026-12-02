@@ -8,7 +8,7 @@
   - `docs/SuperAgent-Go/01_Go工程架构_目录结构与核心底座设计.md` §1、§5.1、§5.2
   - `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md` §1.1、§1.2
   - `docs/SuperAgent-Go/DDD/_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md` §1–§5
-- **前置依赖**：`L0/spec_01 (SA-01)`（`internal/infra/config` `NetworkRuntime`、`internal/infra/obs` 脱敏日志与指标、`internal/infra/lifecycle` `BackgroundGroup`、`internal/core/apperror`）、`L0/spec_04 (SA-04)`（`internal/core/tenant` 多租户与 `TenantPaths`、`internal/arch_test.go`）、`L1/spec_06 (SA-06)`（`internal/core/{domain,spi}` 核心领域模型与 SPI）
+- **前置依赖**：`L0/spec_01 (SA-01)`（`internal/infra/config` `NetworkRuntime`、`internal/infra/obs` 脱敏日志与指标、`internal/infra/lifecycle` `BackgroundGroup`、`internal/core/apperror`）、`L0/spec_04 (SA-04)`（`internal/core/tenant` 多租户与 `TenantPaths`、`internal/arch_test.go`）、`L1/spec_06 (SA-06)`（`internal/core/{model,spi}` 核心领域模型与 SPI）
 - **下游消费者**：`SA-12`（`ClaudeRunner` / `ClaudeWarmPool`）、`SA-13`（`CodexRunner`）、`SA-14`（`McpClient` STDIO 传输与临时 `mcp-config.json` 挂载）、`SA-28`（`ChatService` 消费 `RunnerRegistry` 与 `ImageAttachmentStore`）、`SA-30`（`TaskService` 与 `NodeRuntimeService` / 探测服务消费 `CliPaths` 与 `ProcessLauncher`）
 - **重构参照源码**（绝对路径均基于 `/Users/gaorenjie/Documents/Coding/aiops-workspace/orgin/SuperAgent`）：
   - `superagent-core/src/main/java/com/superagent/core/chat/{AgentRunner.java,AgentRunRequest.java,AgentEvent.java,AgentEventType.java,AgentType.java,ImageAttachment.java,Cancellation.java}`
@@ -72,7 +72,7 @@
 
 > **分层守卫约束（`internal/arch_test.go` 强制校验）**：
 > - `internal/runtime/launcher` 仅允许导入 `internal/core/spi`、`internal/infra/obs` 与 Go 标准库（**严禁导入** `internal/runtime/runner`，避免循环依赖）；
-> - `internal/runtime/runner` 仅允许导入 `internal/core/{domain,spi,tenant,apperror}`、`internal/infra/{lifecycle,obs}`、`internal/runtime/launcher` 与 Go 标准库；
+> - `internal/runtime/runner` 仅允许导入 `internal/core/{model,spi,tenant,apperror}`、`internal/infra/{lifecycle,obs}`、`internal/runtime/launcher` 与 Go 标准库；
 > - 本篇所有包**严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web` 或任何 Redis 客户端库。
 
 ---
@@ -86,13 +86,13 @@
 | 组件 | 存储介质 | 路径 / 数据结构 | 权限与生命周期 | 租户隔离机制 |
 |---|---|---|---|---|
 | `LocalLauncher` 挂载文件 | OS 临时目录 | `superagent-<prefix>-*<suffix>`（如 `superagent-settings-*.json`） | 写入前强制 `Chmod(0o600)`；启动失败立即清理；`ProcessHandle.Close()` 幂等删除 | 每进程独立临时文件，不写入业务工作区 |
-| `RunnerRegistry` | 进程内存 | `sync.RWMutex` 保护 `map[domain.AgentType]spi.AgentRunner` + 确定性注册序切片 | 启动期注册、运行期高频只读并发安全 | 无租户状态（按每次 `AgentRunRequest` 携带 `CompanyID` 运行） |
+| `RunnerRegistry` | 进程内存 | `sync.RWMutex` 保护 `map[model.AgentType]spi.AgentRunner` + 确定性注册序切片 | 启动期注册、运行期高频只读并发安全 | 无租户状态（按每次 `AgentRunRequest` 携带 `CompanyID` 运行） |
 | `JSONLineRunner` 会话文件 | 工作区磁盘 | `<workspaceDir>/.superagent/<cli>-session-<sessionId>` | 目录 `0700`、文件 `0600`；读写校验合法会话 ID | 继承租户隔离的 `workspaceDir` |
 | `ImageAttachmentStore` | 独立附件根目录 | `<attachments.dir>/<companyId>/<ownerId>/<messageId>/<n>.<ext>` | 独立于 Agent 工作区防篡改；目录 `0750`、文件 `0640`；支持按消息删除与过期孤儿目录清理 | `tenant.Path(ctx, root)` 强校验 `companyId` + 36 位 UUID 正则拦截 `..` |
 
 ### 3.2 与上层持久化消费边界
 
-- `JSONLineRunner` 仅通过 `spi.EventSink` 流式回调 `domain.AgentEvent`；事件持久化入 PG17 `agent_event` 表与 `TOKENS` 拦截记账入 `token_usage` 表由上层调用方（`SA-28` `ChatService`、`SA-30` `TaskService`）完成。
+- `JSONLineRunner` 仅通过 `spi.EventSink` 流式回调 `model.AgentEvent`；事件持久化入 PG17 `agent_event` 表与 `TOKENS` 拦截记账入 `token_usage` 表由上层调用方（`SA-28` `ChatService`、`SA-30` `TaskService`）完成。
 
 ---
 
@@ -173,37 +173,37 @@ import (
 	"context"
 	"time"
 
-	"github.com/Karlsk/synapse-os/internal/core/domain"
+	"github.com/Karlsk/synapse-os/internal/core/model"
 	"github.com/Karlsk/synapse-os/internal/core/spi"
 	"github.com/Karlsk/synapse-os/internal/infra/config"
 )
 
 // --- 1. RunnerRegistry 插件注册表 ---
 
-type Registry struct { /* mu sync.RWMutex; runners map[domain.AgentType]spi.AgentRunner; order []domain.AgentType */ }
+type Registry struct { /* mu sync.RWMutex; runners map[model.AgentType]spi.AgentRunner; order []model.AgentType */ }
 
 func NewRegistry() *Registry
 func (r *Registry) Register(runner spi.AgentRunner) error // nil 或重复 AgentType 返回 apperror.Conflict/InvalidArg
-func (r *Registry) Get(t domain.AgentType) (spi.AgentRunner, bool)
+func (r *Registry) Get(t model.AgentType) (spi.AgentRunner, bool)
 func (r *Registry) Capabilities() []spi.RunnerCapabilities // 按注册顺序返回，供前端与路由查询
 
 // --- 2. JSONLineRunner 模板方法基类 ---
 
 // JSONLineAdapter 供任意 NDJSON CLI 适配器实现的扩展钩子
 type JSONLineAdapter interface {
-	Type() domain.AgentType
+	Type() model.AgentType
 	Capabilities() spi.RunnerCapabilities
 	Command() string
 	Timeout() time.Duration
-	Precondition(req domain.AgentRunRequest) error
-	BuildProcessSpec(req domain.AgentRunRequest, resumeID string) (spec spi.ProcessSpec, stdinPayload []byte, err error)
+	Precondition(req model.AgentRunRequest) error
+	BuildProcessSpec(req model.AgentRunRequest, resumeID string) (spec spi.ProcessSpec, stdinPayload []byte, err error)
 	NewParser() spi.StreamParser
 }
 
 // LoggedTokensHook 可选扩展接口：用于不打印 stdout 用量、需从日志文件差值读取 Token 的 CLI
 type LoggedTokensHook interface {
-	BeforeRun(req domain.AgentRunRequest) any
-	LoggedTokens(req domain.AgentRunRequest, before any) []domain.TokenUsage
+	BeforeRun(req model.AgentRunRequest) any
+	LoggedTokens(req model.AgentRunRequest, before any) []model.TokenUsage
 }
 
 type JSONLineRunner struct {
@@ -212,25 +212,25 @@ type JSONLineRunner struct {
 }
 
 func NewJSONLineRunner(adapter JSONLineAdapter, l spi.ProcessLauncher) *JSONLineRunner
-func (r *JSONLineRunner) Type() domain.AgentType
+func (r *JSONLineRunner) Type() model.AgentType
 func (r *JSONLineRunner) Capabilities() spi.RunnerCapabilities
-func (r *JSONLineRunner) Run(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
-func (r *JSONLineRunner) RunChat(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
+func (r *JSONLineRunner) Run(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
+func (r *JSONLineRunner) RunChat(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
 
 // CanWrite 判断请求权限配置是否包含写/执行工具（Edit/Write/Bash 或 SkipPermissions）
-func CanWrite(req domain.AgentRunRequest) bool
+func CanWrite(req model.AgentRunRequest) bool
 // BuildPromptWithMemory 通用提示词拼装（仅首轮/新会话前置 SystemPromptWithMemory）
-func BuildPromptWithMemory(req domain.AgentRunRequest, resumeID string) string
+func BuildPromptWithMemory(req model.AgentRunRequest, resumeID string) string
 // ModelOrDefault 空模型名归一化为 "default"
 func ModelOrDefault(model string) string
 
 // --- 3. Tokens 与事件发射工具 ---
 
-func NewEvent(sessionID string, seq int64, evType domain.AgentEventType, payload string) domain.AgentEvent
-func EmitTokens(sink spi.EventSink, sessionID string, seq int64, usage []domain.TokenUsage)
-func ParseTokens(rawJSON string) ([]domain.TokenUsage, error)
-func FromTotalInput(model string, totalInput, cacheRead, cacheWrite, output, reasoning int64) domain.TokenUsage
-func WithModel(usage []domain.TokenUsage, fallbackModel string) []domain.TokenUsage
+func NewEvent(sessionID string, seq int64, evType model.AgentEventType, payload string) model.AgentEvent
+func EmitTokens(sink spi.EventSink, sessionID string, seq int64, usage []model.TokenUsage)
+func ParseTokens(rawJSON string) ([]model.TokenUsage, error)
+func FromTotalInput(model string, totalInput, cacheRead, cacheWrite, output, reasoning int64) model.TokenUsage
+func WithModel(usage []model.TokenUsage, fallbackModel string) []model.TokenUsage
 
 // --- 4. CliPaths 可执行路径与企业网络环境 ---
 
@@ -270,8 +270,8 @@ type StoredImage struct {
 type ImageAttachmentStore struct { /* root string */ }
 
 func NewImageAttachmentStore(dir string) *ImageAttachmentStore
-func (s *ImageAttachmentStore) Save(ctx context.Context, ownerID, messageID string, uploads []domain.ImageUpload) ([]domain.ImageAttachment, error)
-func (s *ImageAttachmentStore) List(ctx context.Context, ownerID, messageID string) ([]domain.ImageAttachment, error)
+func (s *ImageAttachmentStore) Save(ctx context.Context, ownerID, messageID string, uploads []model.ImageUpload) ([]model.ImageAttachment, error)
+func (s *ImageAttachmentStore) List(ctx context.Context, ownerID, messageID string) ([]model.ImageAttachment, error)
 func (s *ImageAttachmentStore) Read(ctx context.Context, ownerID, messageID string, index int) (*StoredImage, error)
 func (s *ImageAttachmentStore) URLs(ctx context.Context, basePath, ownerID, messageID string) ([]string, error)
 func (s *ImageAttachmentStore) DeleteMessage(ctx context.Context, ownerID, messageID string) error
@@ -643,7 +643,7 @@ func (t *RollingTail) AppendLine(line string) {
 
 - [ ] `docs/SuperAgent-Go/DDD/README.md` 看板：合入后将 `SA-11` 状态由 `draft` 更新为 `已实施（commit <sha>）`
 - [ ] `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md`：若 `ProcessLauncher` / `JSONLineAdapter` 签名有微调，同步回写
-- [ ] `configs/config.example.yaml`：补充 `runtime.node_dir`、`runtime.attachments_dir`、`network.{http_proxy,https_proxy,no_proxy,ca_bundle_file}`、`runtime.npm_registry` 配置项说明
+- [ ] `configs/config.example.yaml`：核对已就位的 `runtime.node_dir`、`paths.attachments`、`network.{http_proxy,https_proxy,no_proxy,ca_bundle_file}`、`runtime.npm_registry` 配置项说明与本篇一致
 
 ---
 

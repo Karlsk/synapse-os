@@ -92,6 +92,15 @@ func TestTapUsageInterceptsTokensAndPassesOthersThrough(t *testing.T) {
 		_ spi.McpToolProvider
 		_ spi.McpToolRegistry
 	)
+
+	ps := spi.ProcessSpec{
+		Command:       "claude",
+		MergeStderr:   true,
+		DiscardStderr: true,
+	}
+	if !ps.MergeStderr || !ps.DiscardStderr {
+		t.Fatalf("ProcessSpec stderr flags mismatch: %+v", ps)
+	}
 }
 
 func TestRuntimeDomainEventsRoundtripOnEventBus(t *testing.T) {

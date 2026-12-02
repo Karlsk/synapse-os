@@ -22,14 +22,16 @@ type TempFileSpec struct {
 
 // ProcessSpec defines an isolated command invocation executed via ProcessLauncher.
 type ProcessSpec struct {
-	CompanyID    string
-	OwnerUserID  string
-	Command      string
-	Args         []string
-	WorkDir      string
-	Env          map[string]string
-	StripEnvKeys []string
-	MountFiles   []TempFileSpec
+	CompanyID     string
+	OwnerUserID   string
+	Command       string
+	Args          []string
+	WorkDir       string
+	Env           map[string]string
+	StripEnvKeys  []string
+	MountFiles    []TempFileSpec
+	MergeStderr   bool // merge child stderr into stdout pipe
+	DiscardStderr bool // discard child stderr when MergeStderr is false
 }
 
 // ProcessHandle manages stdio streams and graceful/forced process-group teardown.

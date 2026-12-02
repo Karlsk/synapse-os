@@ -99,4 +99,9 @@ func TestAgentRunRequestFirstTurnAndSystemPromptWithMemory(t *testing.T) {
 	if ev.ID != 1001 {
 		t.Fatalf("AgentEvent.ID = %d, want 1001", ev.ID)
 	}
+
+	up := ImageUpload{Data: "iVBORw0KGgo=", MediaType: "image/png"}
+	if up.Data == "" || up.MediaType != "image/png" {
+		t.Fatalf("unexpected ImageUpload: %+v", up)
+	}
 }

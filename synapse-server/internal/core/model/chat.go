@@ -124,6 +124,14 @@ type AgentEvent struct {
 	CreatedAt time.Time
 }
 
+// ImageUpload carries raw client-supplied Base64 image payload submitted for
+// storage in ImageAttachmentStore. MediaType is advisory only and ignored
+// during magic-byte sniffing.
+type ImageUpload struct {
+	Data      string `json:"data"`
+	MediaType string `json:"mediaType,omitempty"`
+}
+
 // ImageAttachment carries a local image file path and verified MIME type for a turn.
 type ImageAttachment struct {
 	Path      string
