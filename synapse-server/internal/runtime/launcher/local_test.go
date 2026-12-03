@@ -309,14 +309,17 @@ func TestLocalLauncherStderrModesEnvAndConcurrentWaitClose(t *testing.T) {
 	// Not parallel: mutates process env via t.Setenv to verify StripEnvKeys.
 
 	script := filepath.Join(t.TempDir(), "io_env.sh")
-	body := "#!/bin/sh\necho \"OUT:$FOO:$STRIP_ME\"\necho \"ERR_LINE\" >&2\n"
+	body := "#!/bin/sh\necho \"OUT:$FOO:$STRIP_ME:$SECRET_KEY:$SYNAPSE_PG_DSN:$ANTHROPIC_API_KEY\"\necho \"ERR_LINE\" >&2\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 
 	t.Setenv("STRIP_ME", "should-be-removed")
+	t.Setenv("SECRET_KEY", "host-kek-must-not-leak")
+	t.Setenv("SYNAPSE_PG_DSN", "postgres://secret@db/synapse")
+	t.Setenv("ANTHROPIC_API_KEY", "host-anthropic-must-not-leak")
 
-	// 1. MergeStderr + fallback mergeEnv (resolver == nil)
+	// 1. MergeStderr + fallback mergeEnv (resolver == nil): platform secrets must be stripped by default
 	l := launcher.NewLocalLauncher(nil)
 	h, err := l.Start(context.Background(), spi.ProcessSpec{
 		Command:      script,
@@ -334,8 +337,8 @@ func TestLocalLauncherStderrModesEnvAndConcurrentWaitClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read merged stdout: %v", err)
 	}
-	if !strings.Contains(string(merged), "OUT:bar:") || !strings.Contains(string(merged), "ERR_LINE") {
-		t.Fatalf("unexpected merged output: %q", string(merged))
+	if !strings.Contains(string(merged), "OUT:bar::::") || !strings.Contains(string(merged), "ERR_LINE") {
+		t.Fatalf("unexpected merged output (platform secrets must be stripped): %q", string(merged))
 	}
 
 	// Concurrent Wait and Close must be race-free and idempotent.

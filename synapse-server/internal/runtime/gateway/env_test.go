@@ -39,10 +39,14 @@ func TestEnvAssemblerSanitizeHostEnvForClaudeCodexAndAuthHeaders(t *testing.T) {
 		"XDG_CONFIG_HOME=/home/synapse/.config",
 		"TZ=Asia/Shanghai",
 		"SECRET_KEY=top-secret-kek",
+		"SUPERAGENT_SECRET_KEY=alt-secret-kek",
 		"DATABASE_URL=postgres://user:pass@db/synapse",
+		"SYNAPSE_PG_DSN=postgres://synapse:pass@db/synapse",
 		"PGPASSWORD=pg-secret",
 		"PGUSER=postgres",
 		"SUPER_ADMIN_TOKEN=admin-tok",
+		"SYNAPSE_SUPER_ADMIN_TOKEN=synapse-admin-tok",
+		"SYNAPSE_PROMETHEUS_TOKEN=prom-tok",
 		"S3_SECRET_KEY=s3-secret",
 		"AWS_SECRET_ACCESS_KEY=aws-secret",
 		"FEISHU_APP_SECRET=feishu-secret",
@@ -68,7 +72,8 @@ func TestEnvAssemblerSanitizeHostEnvForClaudeCodexAndAuthHeaders(t *testing.T) {
 	}
 	// Platform secrets & unlisted keys completely stripped.
 	for _, forbidden := range []string{
-		"SECRET_KEY", "DATABASE_URL", "PGPASSWORD", "PGUSER", "SUPER_ADMIN_TOKEN",
+		"SECRET_KEY", "SUPERAGENT_SECRET_KEY", "DATABASE_URL", "SYNAPSE_PG_DSN",
+		"PGPASSWORD", "PGUSER", "SUPER_ADMIN_TOKEN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN",
 		"S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "FEISHU_APP_SECRET", "DINGTALK_CLIENT_SECRET",
 		"OPENAI_API_KEY", "CODEX_API_KEY", "CUSTOM_INTERNAL_SECRET", "RANDOM_UNLISTED_VAR",
 	} {
@@ -89,7 +94,13 @@ func TestEnvAssemblerSanitizeHostEnvForClaudeCodexAndAuthHeaders(t *testing.T) {
 	if envAPI["ANTHROPIC_BASE_URL"] != "https://relay.example" || envAPI["ANTHROPIC_API_KEY"] != "sk-ant" || envAPI["ANTHROPIC_AUTH_TOKEN"] != "" {
 		t.Fatalf("ForClaude(apiKey) = %+v", envAPI)
 	}
-	if !slices.Contains(stripClaude, "SECRET_KEY") || !slices.Contains(stripClaude, "ANTHROPIC_API_KEY") || !slices.Contains(stripClaude, "CUSTOM_INTERNAL_SECRET") {
+	if !slices.Contains(stripClaude, "SECRET_KEY") ||
+		!slices.Contains(stripClaude, "SUPERAGENT_SECRET_KEY") ||
+		!slices.Contains(stripClaude, "SYNAPSE_PG_DSN") ||
+		!slices.Contains(stripClaude, "SYNAPSE_SUPER_ADMIN_TOKEN") ||
+		!slices.Contains(stripClaude, "SYNAPSE_PROMETHEUS_TOKEN") ||
+		!slices.Contains(stripClaude, "ANTHROPIC_API_KEY") ||
+		!slices.Contains(stripClaude, "CUSTOM_INTERNAL_SECRET") {
 		t.Fatalf("ForClaude strip missing expected keys: %v", stripClaude)
 	}
 

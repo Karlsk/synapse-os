@@ -1,6 +1,6 @@
 # spec 14 | Runtime ModelGateway & MCP Client — DirectCredentialGateway、环境净化、McpGrants 与外部 McpClient
 
-- **状态**：`draft`
+- **状态**：`已实施（commit ad0dfa7）`
 - **篇号顺序**：14（L1 执行运行时层，凭据网关与 MCP 协议底座）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` 看板中的 `SA-14`
 - **预估工作量**：`1.5 人天`

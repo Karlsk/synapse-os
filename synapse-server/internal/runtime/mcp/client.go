@@ -473,14 +473,26 @@ type stdioWire struct {
 	waitDone <-chan int
 }
 
+var stdioBlockedHostEnvKeys = []string{
+	"SECRET_KEY", "SUPERAGENT_SECRET_KEY",
+	"SUPER_ADMIN_TOKEN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN",
+	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGUSER",
+	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+	"FEISHU_APP_SECRET", "DINGTALK_CLIENT_SECRET",
+	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+	"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
+}
+
 func (c *McpClient) listStdio(ctx context.Context, spec model.MCPServerSpec) ([]map[string]any, error) {
 	if c.launcher == nil {
 		return nil, apperror.InvalidArg("stdio MCP transport requires ProcessLauncher")
 	}
+	strip := append([]string(nil), stdioBlockedHostEnvKeys...)
 	proc, err := c.launcher.Start(ctx, spi.ProcessSpec{
 		Command:       spec.Command,
 		Args:          spec.Args,
 		Env:           spec.Env,
+		StripEnvKeys:  strip,
 		DiscardStderr: true,
 	})
 	if err != nil {

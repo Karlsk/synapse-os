@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,6 +330,11 @@ func TestMcpClientStdioDiscoveryEarlyExitAndCleanup(t *testing.T) {
 		}
 		if !fl.lastSpec.DiscardStderr {
 			t.Fatalf("expected DiscardStderr=true on stdio ProcessSpec")
+		}
+		for _, secretKey := range []string{"SECRET_KEY", "SUPERAGENT_SECRET_KEY", "DATABASE_URL", "SYNAPSE_PG_DSN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+			if !slices.Contains(fl.lastSpec.StripEnvKeys, secretKey) {
+				t.Fatalf("expected stdio StripEnvKeys to contain %q, got %v", secretKey, fl.lastSpec.StripEnvKeys)
+			}
 		}
 		if !handle.killed.Load() || !handle.closed.Load() {
 			t.Fatalf("expected Kill() and Close() called on stdio handle")

@@ -21,6 +21,19 @@ const (
 	ModeLocal = "local"
 )
 
+// defaultBlockedHostEnvKeys are always stripped from the inherited host
+// environment on every subprocess launch (defense-in-depth against callers
+// forgetting StripEnvKeys); explicit spec.Env entries still take precedence.
+var defaultBlockedHostEnvKeys = []string{
+	"SECRET_KEY", "SUPERAGENT_SECRET_KEY",
+	"SUPER_ADMIN_TOKEN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN",
+	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGUSER",
+	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+	"FEISHU_APP_SECRET", "DINGTALK_CLIENT_SECRET",
+	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+	"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
+}
+
 // PathResolver decouples executable path discovery and environment construction
 // (implemented by runner.CliPaths) from launcher so there is no package cycle.
 type PathResolver interface {
@@ -100,12 +113,16 @@ func (l *LocalLauncher) Start(ctx context.Context, spec spi.ProcessSpec) (spi.Pr
 		}
 	}
 
+	stripKeys := make([]string, 0, len(defaultBlockedHostEnvKeys)+len(spec.StripEnvKeys))
+	stripKeys = append(stripKeys, defaultBlockedHostEnvKeys...)
+	stripKeys = append(stripKeys, spec.StripEnvKeys...)
+
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = spec.WorkDir
 	if l.resolver != nil {
-		cmd.Env = l.resolver.BuildEnv(os.Environ(), spec.Env, spec.StripEnvKeys)
+		cmd.Env = l.resolver.BuildEnv(os.Environ(), spec.Env, stripKeys)
 	} else {
-		cmd.Env = mergeEnv(os.Environ(), spec.Env, spec.StripEnvKeys)
+		cmd.Env = mergeEnv(os.Environ(), spec.Env, stripKeys)
 	}
 	setProcGroup(cmd)
 
@@ -226,7 +243,9 @@ func (h *localHandle) Terminate(grace time.Duration) error {
 		return nil
 	}
 	if grace <= 0 {
-		return h.Kill()
+		err := h.Kill()
+		go func() { _, _ = h.Wait() }()
+		return err
 	}
 	_ = terminateProcGroup(h.pid)
 	go func() { _, _ = h.Wait() }()
