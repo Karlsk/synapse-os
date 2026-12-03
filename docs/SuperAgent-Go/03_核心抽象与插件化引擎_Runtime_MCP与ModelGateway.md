@@ -117,7 +117,7 @@ type ModelGateway interface {
 }
 ```
 
-- **V1 实现 (`DirectCredentialGateway`)**：封装 `CredentialService` 严格按当前租户解析加密密钥池，无密钥即返 `403 NoCompanyKey`（绝不回退宿主机环境变量）；零输出端点报错时标记原 Key 为 `ERROR` 并自动返回下一优先级 Key。
+- **V1 实现 (`DirectCredentialGateway` + `EnvAssembler`)**：通过依赖反转端口 `CredentialResolver` 委托 L2 `CredentialService` 严格按当前租户解析加密密钥池，无密钥即透传 `403 Forbidden`（绝不回退宿主机环境变量）；零输出端点报错时仅对可恢复端点故障（`IsEndpointFailure`）触发切换。配套 `EnvAssembler` 对子进程实施**宿主机敏感环境变量白名单过滤**（强制剥离 `SECRET_KEY`/`DATABASE_URL`/`PGPASSWORD`/`SUPER_ADMIN_TOKEN`/S3/IM/宿主机模型 Key）并按厂商组装 Claude/Codex 凭据与企业代理/CA。
 - **V2 平滑演进 (`ProxyModelGateway`)**：二期上线集中式三协议网关后，只需替换该接口实现，向沙箱下发 `http://<gateway>/v1` + 单回合临时代理令牌，真实厂商 Key 彻底留在控制面，上层全部执行器零改动。
 
 ---
@@ -149,7 +149,8 @@ type ModelGateway interface {
 
 - **协议规范**：完整实现 MCP Streamable-HTTP JSON-RPC 2.0（`protocolVersion: "2024-11-05"`），`GET /mcp` 返回 `405`，无 `id` 通知返回 `202 Accepted`，鉴权走 `Authorization: Bearer <48-hex>`（无效返 `401`）。
 - **工具级错误统一修复**：在 `internal/web/mcp` 统一拦截所有 `McpToolError` 及预期领域异常（如任务不存在/忙碌、参数非法），返回 JSON-RPC `result` + `"isError": true`（文本前缀 `"错误："`），彻底修复原版 `TaskMcpTools` 漏捕异常导致返回 `-32603` 的问题。
-- **`McpGrants` 内存并发管理**：`sync.RWMutex` 维护 `grants[token]`、`standIns[standingToken] = activeToken`；每条 Grant 绑定 `CompanyID`、`Kind (CHAT|TASK|SUPER)`、`Owner`、`AgentID`、`TaskID`、`SessionID`、`MessageID`、`Workspace`；回合结束 `defer grants.Close(token)` 确定性吊销；工作区文件校验使用 `filepath.EvalSymlinks` 强校验位于 `Workspace` 之内且为常规文件；服务就绪后异步发起 `ping` 自检记录 `SelfStatus`。
+- **`McpGrants` 内存并发管理**：`sync.RWMutex` 维护 `grants[token]`、`companies[token]`、`standIns[standingToken] = activeToken` 及进程内随机 32B `hmacKey`（签发 `<48-hex>.<16-hex>` 动态令牌并以恒定时间比对防篡改）；每条 Grant 绑定 `CompanyID`、`Kind (CHAT|TASK|SUPER)`、`Owner`、`AgentID`、`TaskID`、`SessionID`、`MessageID`、`Workspace`；回合结束 `defer grants.Close(token)` 确定性吊销；工作区文件校验使用双侧 `filepath.EvalSymlinks` + `filepath.Rel` 强校验防软链接与兄弟前缀逃逸且为常规文件；服务就绪后经 L0 `lifecycle.BackgroundGroup` + `httpclient` 异步发起 `ping` 自检记录 `SelfStatus`。
+- **`McpClient` 双信任策略隔离**：外部只读 `tools/list` 客户端（协议 `2025-06-18`，支持 Streamable HTTP / Legacy SSE / Stdio）强制消费 L0 `httpclient` 双客户端并校验 `Profile()`：默认 `TrustUntrusted` 走 `UntrustedEgressClient`（`DialContext` 级拦截回环/私网与 DNS Rebinding），仅管理员显式配置的私网连接器使用 `TrustInternalAdmin`（`TrustedClient`，含企业代理与自签 CA）；Stdio 统一经 `spi.ProcessLauncher` 启动与 `Kill()+Close()` 清理。
 
 ---
 
