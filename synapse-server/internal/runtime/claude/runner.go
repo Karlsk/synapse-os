@@ -340,10 +340,11 @@ func (r *ClaudeRunner) attempt(
 }
 
 func (r *ClaudeRunner) buildSettingsJSON(req model.AgentRunRequest) ([]byte, bool, error) {
-	if req.Credential == nil && len(req.Images) == 0 {
-		return nil, false, nil
+	// Always disable Claude Code's host-global auto-memory (~/.claude/projects/*/memory/)
+	// because Synapse-OS manages tenant-isolated long-term memory itself (SA-29).
+	root := map[string]any{
+		"autoMemoryEnabled": false,
 	}
-	root := make(map[string]any, 2)
 	if len(req.Images) > 0 {
 		// Disables Claude artifacts edge incompatibility on image turns.
 		root["enableArtifact"] = false
@@ -431,6 +432,7 @@ func (r *ClaudeRunner) buildProcessSpec(ctx context.Context, req model.AgentRunR
 
 	env, strip := r.envPrep.ForClaude(req.Credential)
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
 
 	companyID, _ := tenant.Require(ctx)
 	return spi.ProcessSpec{

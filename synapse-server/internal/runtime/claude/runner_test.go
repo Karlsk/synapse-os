@@ -148,7 +148,9 @@ func TestClaudeRunnerCommandAssemblySecurityAndImageStdin(t *testing.T) {
 			t.Fatalf("launched count = %d, want 1", len(fl.specs))
 		}
 		spec := fl.specs[0]
-		if spec.CompanyID != "acme" || spec.Env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" {
+		if spec.CompanyID != "acme" ||
+			spec.Env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" ||
+			spec.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
 			t.Fatalf("unexpected spec company/env: company=%q env=%+v", spec.CompanyID, spec.Env)
 		}
 		if spec.Env["ANTHROPIC_AUTH_TOKEN"] != "sk-secret" || spec.Env["ANTHROPIC_BASE_URL"] != "https://relay.corp" {
@@ -185,6 +187,9 @@ func TestClaudeRunnerCommandAssemblySecurityAndImageStdin(t *testing.T) {
 		envObj := settingsJSON["env"].(map[string]any)
 		if envObj["ANTHROPIC_API_KEY"] != "" || envObj["ANTHROPIC_AUTH_TOKEN"] != "sk-secret" || envObj["ANTHROPIC_BASE_URL"] != "https://relay.corp" {
 			t.Fatalf("settings env mismatch: %+v", envObj)
+		}
+		if settingsJSON["autoMemoryEnabled"] != false {
+			t.Fatalf("expected autoMemoryEnabled=false in settings: %+v", settingsJSON)
 		}
 		if _, hasArtifact := settingsJSON["enableArtifact"]; hasArtifact {
 			t.Fatalf("enableArtifact should not be set on text-only turn")

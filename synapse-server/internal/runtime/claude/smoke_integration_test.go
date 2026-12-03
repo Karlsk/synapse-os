@@ -93,6 +93,9 @@ func TestClaudeSmokeHelperProcess(t *testing.T) {
 	if os.Getenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") != "1" {
 		fail("missing CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
 	}
+	if os.Getenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY") != "1" {
+		fail("missing CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+	}
 
 	// 2. Verify mounted --settings and --mcp-config exist on disk with strict 0600 permissions.
 	for label, p := range map[string]string{"settings": settingsPath, "mcp-config": mcpPath} {
@@ -113,10 +116,14 @@ func TestClaudeSmokeHelperProcess(t *testing.T) {
 		fail("read settings: " + err.Error())
 	}
 	var settingsDoc struct {
-		Env map[string]string `json:"env"`
+		AutoMemoryEnabled *bool             `json:"autoMemoryEnabled"`
+		Env               map[string]string `json:"env"`
 	}
 	if err := json.Unmarshal(settingsRaw, &settingsDoc); err != nil {
 		fail("parse settings: " + err.Error())
+	}
+	if settingsDoc.AutoMemoryEnabled == nil || *settingsDoc.AutoMemoryEnabled {
+		fail("expected autoMemoryEnabled=false in settings")
 	}
 	if settingsDoc.Env["ANTHROPIC_API_KEY"] != "sk-smoke-tenant" || settingsDoc.Env["ANTHROPIC_AUTH_TOKEN"] != "" {
 		fail(fmt.Sprintf("unexpected settings env: %+v", settingsDoc.Env))
