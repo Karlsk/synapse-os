@@ -1,6 +1,6 @@
 # spec 11 | Runtime Launcher & Runner Framework — 进程启动器、大行管道、Runner 注册表与图片附件存储
 
-- **状态**：`draft`
+- **状态**：`已实施（commit 37ace31）`
 - **篇号顺序**：11（L1 执行运行时层首篇）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` 看板中的 `SA-11`
 - **预估工作量**：`1.5 人天`

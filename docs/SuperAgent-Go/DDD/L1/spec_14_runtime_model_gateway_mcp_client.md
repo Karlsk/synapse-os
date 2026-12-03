@@ -8,7 +8,7 @@
   - `docs/SuperAgent-Go/01_Go工程架构_目录结构与核心底座设计.md` §1、§4.2、§5.1
   - `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md` §1.3、§3、§4
   - `docs/SuperAgent-Go/DDD/_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md` §4、§5.3、§5.8
-- **前置依赖**：`L0/spec_03 (SA-03)`（`internal/infra/httpclient` 双 Profile 可信 `NewTrusted` / 不可信 `NewUntrustedEgress` 客户端与 `internal/core/egress`；并传递复用 `SA-01` `internal/infra/{obs,lifecycle}` 与 `SA-04` `internal/core/{tenant,crypto}`）、`L1/spec_06 (SA-06)`（`internal/core/{domain,spi}` 核心领域模型与 SPI）
+- **前置依赖**：`L0/spec_03 (SA-03)`（`internal/infra/httpclient` 双 Profile 可信 `NewTrusted` / 不可信 `NewUntrustedEgress` 客户端与 `internal/core/egress`；并传递复用 `SA-01` `internal/infra/{obs,lifecycle}` 与 `SA-04` `internal/core/{tenant,crypto}`）、`L1/spec_06 (SA-06)`（`internal/core/{model,spi}` 核心领域模型与 SPI）
 - **下游消费者**：`SA-12`（`ClaudeRunner`/`ClaudeWarmPool` 消费 `EnvAssembler.ForClaude` 与 `McpGrants.StandIn`/`Release`/`TokenIn`）、`SA-13`（`CodexRunner` 消费 `EnvAssembler.ForCodex`）、`SA-20`（`ConnectorService`/`ConnectorToolsService` 消费 `McpClient` 与 `McpGrants.WithServers`）、`SA-28`（`ChatService` 消费 `ModelGateway` 与 `McpGrants`）、`SA-38`（L5 Web `/mcp` 协议端点薄壳消费 `McpDispatcher`）
 - **重构参照源码**（绝对路径均基于 `/Users/gaorenjie/Documents/Coding/aiops-workspace/orgin/SuperAgent`）：
   - `superagent-platform/src/main/java/com/superagent/platform/provider/{CredentialService.java,EndpointFailures.java}`
@@ -68,8 +68,8 @@ Agent 执行时涉及两类最高敏感度边界：**模型 API 凭据注入**�
 | 6 | 同包单元测试套件（Gateway 解析与 failover、敏感环境白名单过滤、Grants 令牌/HMAC/符号链接防逃逸/自检、Dispatcher 错误修复、Client 三传输与 SSRF 隔离） | `internal/runtime/gateway/*_test.go`、`internal/runtime/mcp/*_test.go` | 新增 |
 
 > **分层守卫约束**：
-> - `internal/runtime/gateway` 仅允许导入 `internal/core/{domain,spi,tenant,apperror,crypto}`、`internal/infra/obs` 与 Go 标准库；
-> - `internal/runtime/mcp` 仅允许导入 `internal/core/{domain,spi,tenant,apperror}`、`internal/infra/{httpclient,lifecycle,obs}` 与 Go 标准库；
+> - `internal/runtime/gateway` 仅允许导入 `internal/core/{model,spi,tenant,apperror,crypto}`、`internal/infra/obs` 与 Go 标准库；
+> - `internal/runtime/mcp` 仅允许导入 `internal/core/{model,spi,tenant,apperror}`、`internal/infra/{httpclient,lifecycle,obs}` 与 Go 标准库；
 > - **严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web` 或任何 Redis 客户端库。
 
 ---
@@ -102,14 +102,14 @@ import (
 	"net/http"
 
 	"github.com/Karlsk/synapse-os/internal/core/crypto"
-	"github.com/Karlsk/synapse-os/internal/core/domain"
+	"github.com/Karlsk/synapse-os/internal/core/model"
 	"github.com/Karlsk/synapse-os/internal/core/spi"
 )
 
 // CredentialResolver 依赖反转端口：由 L2 CredentialService 实现并在 wire.go 注入，避免 L1 import L2
 type CredentialResolver interface {
-	ResolveCurrent(ctx context.Context, providerKey string, excludeCredID string) (*domain.RunCredential, error)
-	Failover(ctx context.Context, providerKey string, used *domain.RunCredential, errMsg string) (*domain.RunCredential, bool, error)
+	ResolveCurrent(ctx context.Context, providerKey string, excludeCredID string) (*model.RunCredential, error)
+	Failover(ctx context.Context, providerKey string, used *model.RunCredential, errMsg string) (*model.RunCredential, bool, error)
 }
 
 // DirectCredentialGateway 实现 spi.ModelGateway（V1 直连凭据池实现；V2 替换为 ProxyModelGateway 时上层零改动）
@@ -144,9 +144,9 @@ type EnvAssembler struct { /* policy EnvPolicy */ }
 
 func NewEnvAssembler(policy EnvPolicy) *EnvAssembler
 // ForClaude 返回 Claude 子进程需叠加的 env 与必须剥离的宿主机 StripEnvKeys（含 ANTHROPIC_* 及平台机密）
-func (a *EnvAssembler) ForClaude(cred *domain.RunCredential) (env map[string]string, strip []string)
+func (a *EnvAssembler) ForClaude(cred *model.RunCredential) (env map[string]string, strip []string)
 // ForCodex 返回 Codex 子进程需叠加的 env 与必须剥离的宿主机 StripEnvKeys（含 OPENAI_API_KEY/CODEX_API_KEY 及平台机密）
-func (a *EnvAssembler) ForCodex(cred *domain.RunCredential) (env map[string]string, strip []string)
+func (a *EnvAssembler) ForCodex(cred *model.RunCredential) (env map[string]string, strip []string)
 // SanitizeHostEnv 按白名单+黑名单过滤宿主机 os.Environ()，彻底阻断子进程读取平台机密
 func (a *EnvAssembler) SanitizeHostEnv(hostEnv []string, extra map[string]string, extraStrip []string) []string
 // AuthHeaders 为上游模型 HTTP 调用生成脱敏外发头（Authorization: Bearer 或 x-api-key）
@@ -163,7 +163,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/Karlsk/synapse-os/internal/core/domain"
+	"github.com/Karlsk/synapse-os/internal/core/model"
 	"github.com/Karlsk/synapse-os/internal/core/spi"
 	"github.com/Karlsk/synapse-os/internal/infra/httpclient"
 	"github.com/Karlsk/synapse-os/internal/infra/lifecycle"
@@ -238,7 +238,7 @@ func (g *McpGrants) Release(standing string)
 func (g *McpGrants) McpConfig(grant *Grant) string
 func (g *McpGrants) WorkspaceFile(grant *Grant, file string) (string, error)
 
-func WithServers(baseConfig string, servers []domain.McpServerSpec) string
+func WithServers(baseConfig string, servers []model.MCPServerSpec) string
 func TokenIn(mcpConfig string) string
 func RequireDocAccess(grant *Grant, tool string) error
 // BuildTempConfigMount 生成供 LocalLauncher 使用的 0600 TempFileSpec
@@ -293,7 +293,7 @@ type McpClient struct {
 
 // NewMcpClient 校验两个客户端的 Profile() 防误混用，否则返回 apperror.InvalidArg
 func NewMcpClient(l spi.ProcessLauncher, trusted, untrusted *httpclient.Client, logger *slog.Logger) (*McpClient, error)
-func (c *McpClient) ListTools(ctx context.Context, spec domain.McpServerSpec, timeout time.Duration, policy TrustPolicy) ([]map[string]any, error)
+func (c *McpClient) ListTools(ctx context.Context, spec model.MCPServerSpec, timeout time.Duration, policy TrustPolicy) ([]map[string]any, error)
 ```
 
 ### 4.2 路由契约（供 L5 `SA-38` `/mcp` 端点直接透传）
@@ -399,7 +399,7 @@ func (g *DirectCredentialGateway) ReportEndpointFailure(ctx context.Context, pro
 	}, nil
 }
 
-func (a *EnvAssembler) ForClaude(cred *domain.RunCredential) (map[string]string, []string) {
+func (a *EnvAssembler) ForClaude(cred *model.RunCredential) (map[string]string, []string) {
 	env := make(map[string]string, 4)
 	strip := append([]string(nil), builtinBlockedHostKeys...)
 	strip = append(strip, a.policy.ExtraBlockedKeys...)
@@ -417,7 +417,7 @@ func (a *EnvAssembler) ForClaude(cred *domain.RunCredential) (map[string]string,
 	return env, strip
 }
 
-func (a *EnvAssembler) ForCodex(cred *domain.RunCredential) (map[string]string, []string) {
+func (a *EnvAssembler) ForCodex(cred *model.RunCredential) (map[string]string, []string) {
 	env := make(map[string]string, 4)
 	strip := append([]string(nil), builtinBlockedHostKeys...)
 	strip = append(strip, a.policy.ExtraBlockedKeys...)

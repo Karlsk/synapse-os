@@ -60,7 +60,7 @@ Claude Code 是 SuperAgent V1 最核心的 GA 编码与对话执行引擎。每�
 | 3 | `ClaudeWarmPool`（租户键控 LRU 热池、SHA-256 指纹、预热/租借/归还、`StandIn`、三态 Outcome、差分计量、`BackgroundGroup` 生命周期接线） | `internal/runtime/claude/warm_pool.go` | 新增 |
 | 4 | 同包单元测试套件（命令参数与防注入、解析器全帧与中断补记、热池并发 LRU/指纹/StandIn/差分/冷降级/优雅停机） | `internal/runtime/claude/{runner_test.go,parser_test.go,warm_pool_test.go}` | 新增 |
 
-> **分层守卫约束**：`internal/runtime/claude` 仅允许导入 `internal/core/{domain,spi,tenant,apperror}`、`internal/infra/{lifecycle,obs}`、`internal/runtime/{launcher,runner,gateway,mcp}` 与 Go 标准库；**严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web` 或任何 Redis 依赖。
+> **分层守卫约束**：`internal/runtime/claude` 仅允许导入 `internal/core/{model,spi,tenant,apperror}`、`internal/infra/{lifecycle,obs}`、`internal/runtime/{launcher,runner,gateway,mcp}` 与 Go 标准库；**严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web` 或任何 Redis 依赖。
 
 ---
 
@@ -90,12 +90,13 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/Karlsk/synapse-os/internal/core/domain"
+	"github.com/Karlsk/synapse-os/internal/core/model"
 	"github.com/Karlsk/synapse-os/internal/core/spi"
 	"github.com/Karlsk/synapse-os/internal/infra/lifecycle"
 	"github.com/Karlsk/synapse-os/internal/infra/obs"
 	"github.com/Karlsk/synapse-os/internal/runtime/gateway"
 	"github.com/Karlsk/synapse-os/internal/runtime/mcp"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -139,31 +140,31 @@ func NewClaudeRunner(
 	bgGroup *lifecycle.BackgroundGroup,
 ) *ClaudeRunner
 
-func (r *ClaudeRunner) Type() domain.AgentType
+func (r *ClaudeRunner) Type() model.AgentType
 func (r *ClaudeRunner) Capabilities() spi.RunnerCapabilities
-func (r *ClaudeRunner) Run(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
-func (r *ClaudeRunner) RunChat(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
+func (r *ClaudeRunner) Run(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
+func (r *ClaudeRunner) RunChat(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
 func (r *ClaudeRunner) WarmPool() *ClaudeWarmPool // 仅用于运维指标/预热/单测观测；WarmEnabled=false 时为 nil
 func (r *ClaudeRunner) Close() error              // 幂等优雅关闭热池内全部进程
 
 // --- StreamParser ---
 
 type ParsedEvent struct {
-	Type              domain.AgentEventType
+	Type              model.AgentEventType
 	Payload           string
-	CostUSD           *float64
+	CostUSD           *decimal.Decimal
 	PermissionDenials []string
-	Tokens            []domain.TokenUsage
+	Tokens            []model.TokenUsage
 }
 
 type StreamParser struct { /* messageUsage, messageModel, resultSeen */ }
 
 func NewStreamParser() *StreamParser
 func (p *StreamParser) Parse(line []byte) (*ParsedEvent, bool)
-func (p *StreamParser) ParseLine(line []byte) ([]domain.AgentEvent, error) // 实现 spi.StreamParser
-func (p *StreamParser) Finish() []domain.AgentEvent
-func (p *StreamParser) Usage(fallbackModel string) ([]domain.TokenUsage, *float64)
-func (p *StreamParser) UnreportedTokens() []domain.TokenUsage
+func (p *StreamParser) ParseLine(line []byte) ([]model.AgentEvent, error) // 实现 spi.StreamParser
+func (p *StreamParser) Finish() []model.AgentEvent
+func (p *StreamParser) Usage(fallbackModel string) ([]model.TokenUsage, *decimal.Decimal)
+func (p *StreamParser) UnreportedTokens() []model.TokenUsage
 
 // --- WarmPool ---
 
@@ -181,9 +182,9 @@ func (p *ClaudeWarmPool) RegisterLifecycle(bgGroup *lifecycle.BackgroundGroup)
 // RegisterShutdown 将 CloseAll 注册到 L0 lifecycle.ShutdownManager 的 PhaseConnections（≤5s 预算）
 func (p *ClaudeWarmPool) RegisterShutdown(sm *lifecycle.ShutdownManager)
 // Warmup 按租户+会话预先拉起并驻留一个空闲热进程（若已存在且指纹一致则幂等跳过）
-func (p *ClaudeWarmPool) Warmup(ctx context.Context, req domain.AgentRunRequest) error
+func (p *ClaudeWarmPool) Warmup(ctx context.Context, req model.AgentRunRequest) error
 // Run 在热进程上执行一轮对话；返回 false 表示未产出任何用户可见输出（OutcomeNothing），由调用方无缝冷降级
-func (p *ClaudeWarmPool) Run(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) bool
+func (p *ClaudeWarmPool) Run(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) bool
 // EvictSession 主动驱逐指定租户+会话的热进程（如切换人设/清空会话/禁用租户）
 func (p *ClaudeWarmPool) EvictSession(companyID, sessionID string)
 // CloseAll 幂等优雅关闭所有空闲及在途热进程，并清理挂载临时文件
@@ -218,7 +219,7 @@ func (p *ClaudeWarmPool) Stats() WarmPoolStats
 2. **禁止 Prompt 与密钥落日志**：启动日志只记录脱敏后的命令骨架（严禁打印 `--` 后的 Prompt、API Key、`Bearer` Token 与 Base64 图片内容），日志统一经 L0 `internal/infra/obs` 脱敏处理器输出；
 3. **锁外关进程铁律**：`ClaudeWarmPool` 绝不在持有 `p.mu` 时调用 `Terminate`/`Close`/`Wait`，防止单进程 2s 优雅等待阻塞所有租户会话的租借与归还；
 4. **Stand-In 最小暴露窗口**：热进程固定的 `standingToken` 仅在单回合执行期间经 `grants.StandIn(standing, current)` 映射为当前回合 Grant，`defer grants.Release(standing)` 保证空闲态热进程任何 `/mcp` 请求恒返 `401`；
-5. **严禁跨租户热池串用**：池主键强制为 `warmKey{CompanyID, SessionID}`（若 `req.CompanyID` 为空则经 `tenant.Require(ctx)` 回填；缺失租户上下文直接拒绝入池并走冷路径/报错）。
+5. **严禁跨租户热池串用**：池主键强制为 `warmKey{CompanyID, SessionID}`，其中 `CompanyID` 严格经 `tenant.Require(ctx)` 从上下文提取（Fail-Closed，缺失租户上下文直接拒绝入池并走冷路径/报错）。
 
 ---
 
@@ -265,7 +266,7 @@ const (
 	retryNewConversation
 )
 
-func (r *ClaudeRunner) buildSettingsJSON(req domain.AgentRunRequest) ([]byte, bool, error) {
+func (r *ClaudeRunner) buildSettingsJSON(req model.AgentRunRequest) ([]byte, bool, error) {
 	if req.Credential == nil && len(req.Images) == 0 {
 		return nil, false, nil
 	}
@@ -293,7 +294,7 @@ func (r *ClaudeRunner) buildSettingsJSON(req domain.AgentRunRequest) ([]byte, bo
 	return b, true, err
 }
 
-func (r *ClaudeRunner) buildProcessSpec(req domain.AgentRunRequest, kept bool) (spi.ProcessSpec, error) {
+func (r *ClaudeRunner) buildProcessSpec(ctx context.Context, req model.AgentRunRequest, kept bool) (spi.ProcessSpec, error) {
 	var mountFiles []spi.TempFileSpec
 	args := []string{"-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose"}
 
@@ -350,8 +351,9 @@ func (r *ClaudeRunner) buildProcessSpec(req domain.AgentRunRequest, kept bool) (
 	env, strip := r.envPrep.ForClaude(req.Credential)
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 
+	companyID, _ := tenant.Require(ctx)
 	return spi.ProcessSpec{
-		CompanyID:    req.CompanyID,
+		CompanyID:    companyID,
 		OwnerUserID:  req.OwnerUserID,
 		Command:      r.cfg.Command,
 		Args:         args,
@@ -545,7 +547,7 @@ func (p *ClaudeWarmPool) CloseAll() {
 
 - [ ] `docs/SuperAgent-Go/DDD/README.md` 看板：合入后将 `SA-12` 状态更新为 `已实施（commit <sha>）`
 - [ ] `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md` §2.1：同步多租户 `warmKey{CompanyID, SessionID}` 与 `BackgroundGroup` 接线说明
-- [ ] `configs/config.example.yaml`：确认 `runtime.claude.{command,timeout_seconds,warm.enabled,warm.idle_minutes,warm.max}` 配置注释完备
+- [ ] `configs/config.example.yaml`：确认 `agent.claude.{command,timeout_seconds,warm_enabled,warm_idle_minutes,warm_max}` 配置注释完备
 
 ---
 
