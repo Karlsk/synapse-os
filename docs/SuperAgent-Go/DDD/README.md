@@ -147,7 +147,7 @@ flowchart TD
 | 11 | `SA-11` | [L1/spec_11_runtime_launcher_runner_framework.md](./L1/spec_11_runtime_launcher_runner_framework.md) | `internal/runtime/{launcher,runner}` | 1.5d | [_epic/L1/spec_03](./_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md) | `已实施` |
 | 12 | `SA-12` | [L1/spec_12_runtime_claude_adapter_warmpool.md](./L1/spec_12_runtime_claude_adapter_warmpool.md) | `internal/runtime/claude` | 2.0d | [_epic/L1/spec_03](./_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md) | `draft` |
 | 13 | `SA-13` | [L1/spec_13_runtime_codex_adapter.md](./L1/spec_13_runtime_codex_adapter.md) | `internal/runtime/codex` | 1.5d | [_epic/L1/spec_03](./_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md) | `draft` |
-| 14 | `SA-14` | [L1/spec_14_runtime_model_gateway_mcp_client.md](./L1/spec_14_runtime_model_gateway_mcp_client.md) | `internal/runtime/{gateway,mcp}` | 1.5d | [_epic/L1/spec_03](./_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md) | `draft` |
+| 14 | `SA-14` | [L1/spec_14_runtime_model_gateway_mcp_client.md](./L1/spec_14_runtime_model_gateway_mcp_client.md) | `internal/runtime/{gateway,mcp}` | 1.5d | [_epic/L1/spec_03](./_epic/L1/spec_03_runtime_launcher_claude_codex_mcp.md) | `已实施` |
 
 ### L2 — 平台管理与企业资产层（9 篇，合计 14.5 人天）
 

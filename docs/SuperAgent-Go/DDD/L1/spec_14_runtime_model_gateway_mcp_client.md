@@ -261,6 +261,21 @@ func NewToolError(msg string) *McpToolError
 
 type ToolDef map[string]any
 
+// McpTools 构建器与参数解析辅助函数（1:1 对齐 McpTools.java:16-83，2A 拍板补充）
+type PropField struct {
+	Name   string
+	Schema map[string]any
+}
+
+func Tool(name, description string, properties map[string]any, required ...string) ToolDef
+func Req(name, typ, desc string) PropField
+func Opt(name, typ, desc string) PropField
+func Props(fields ...PropField) map[string]any
+func Str(args map[string]any, key string) string
+func StrPtr(args map[string]any, key string) *string
+func RequireArg(args map[string]any, key string) (string, error)
+func RequireOwner(grant *Grant, what string) (string, error)
+
 type McpToolProvider interface {
 	Kinds() []GrantKind
 	Tools() []ToolDef
@@ -564,7 +579,7 @@ func isToolFacingError(err error) bool {
 
 - [ ] `docs/SuperAgent-Go/DDD/README.md` 看板：合入后将 `SA-14` 状态更新为 `已实施（commit <sha>）`
 - [ ] `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md` §1.3、§3：同步 `EnvAssembler` 白名单过滤契约与 `McpClient` 双信任客户端策略
-- [ ] `configs/config.example.yaml`：补充 `mcp.self_url`、`runtime.env.allowed_host_keys`、`runtime.env.extra_blocked_keys` 配置说明
+- [ ] `configs/config.example.yaml`：核对已就位的 `mcp.self_url` 配置项（1A 拍板：`EnvPolicy` 使用内置默认宿主机环境变量白名单/黑名单，不修改 `SA-01` `RuntimeConfig` 或新增多余 YAML 键）
 
 ---
 
