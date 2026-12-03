@@ -131,10 +131,11 @@ type ModelGateway interface {
    - **双分支自愈重试**：首轮报 `"is already in use"` 自动切 `--resume <sessionId>` 重试；续跑报 `"No conversation found with session ID"` 抑制错误、发 `THINKING` 提示并清空 `agentSessionId` 重开新会话（携带完整记忆结转）。
    - **原生图片支持**：有图片时切 `--input-format stream-json` 经 `stdin` 发送含 base64 `image` 块的 JSON 行。
 2. **Go 并发长驻热进程池 (`ClaudeWarmPool`)**：
-   - **数据结构**：`sync.Mutex` 保护 `container/list` 双向链表 + `map[string]*list.Element` 实现 O(1) LRU（默认上限 `max = 20`，空闲超时 `10m`）；后台单 goroutine `time.NewTicker(30 * time.Second)` 清扫超时或已退出进程。
-   - **执行期移出池**：取用会话时立即从 LRU 移出，确保无并发争抢、不被后台清扫误杀；仅在 `OutcomeDone && alive && ctx.Err() == nil` 时归还，超容淘汰队尾并在**锁外**优雅关闭（`stdin.Close()` -> `SIGTERM` -> 2s -> `SIGKILL`）。
-   - **8 维 SHA-256 指纹**：对 `workspaceDir`、`model`、`systemPrompt`、`allowedTools`、`skipPermissions`、`hasImages`、剥离平台自身 Bearer 的 `mcpConfig` 及 `endpoint(baseUrl/bearer/apiKey)` 计算 SHA-256，任一变化即销毁重建。
-   - **Stand-In 令牌与差分计量**：回合起止自动执行 `grants.StandIn(standing, current)` / `defer grants.Release(standing)`；跟踪上次 `reportedCost` 与 `reportedTokens`，每轮扣减前值后仅发出本轮增量；`OutcomeNothing` 自动销毁热进程无缝降级冷启动 `Run()`；`OutcomeBroken` 补记 `unreportedTokens()` 后报错退出。
+   - **多租户键控与数据结构**：严格以 `warmKey{CompanyID, SessionID}` 为主键（`CompanyID` 经 `tenant.Require(ctx)` Fail-Closed 提取，严禁跨租户复用）；`sync.Mutex` 保护 `container/list` 双向链表 + `map[warmKey]*list.Element` + `inFlight` 集合实现 O(1) LRU（默认上限 `max = 20`，空闲超时 `10m`），并实时上报 `obs.Metrics.CLIWarmPoolSize` (`superagent_cli_warm_pool_size`)。
+   - **优雅生命周期接线**：通过 `RegisterLifecycle(bgGroup)` 将 30s 周期空闲清扫循环挂入 L0 `lifecycle.BackgroundGroup`（`bgCtx` 取消自动触发 `CloseAll()`），并通过 `RegisterShutdown(sm)` 挂入 `lifecycle.ShutdownManager` 的 `PhaseConnections`（5s 预算），幂等关闭全部空闲及在途热进程。
+   - **执行期移出池**：取用会话时立即从 LRU 移出至 `inFlight`，确保无并发争抢、不被后台清扫误杀；仅在 `outcomeDone && alive && ctx.Err() == nil` 时归还，超容淘汰队尾并在**锁外**优雅关闭（`stdin.Close()` -> `SIGTERM` -> 2s -> `SIGKILL` -> `Close()`）。
+   - **9 维 SHA-256 指纹**：对 `companyID`、`workspaceDir`、`model`、`systemPrompt`（不含 `memory`）、`allowedTools`、`skipPermissions`、`hasImages`、剥离平台自身 Bearer 的 `mcpConfig` 及 `endpoint(baseUrl/bearer/apiKey)` 计算 SHA-256，任一变化即销毁重建，仅更换每回合自身 MCP Token 不触发重建。
+   - **Stand-In 令牌与定点差分计量**：回合起止自动执行 `grants.StandIn(standing, current)` / `defer grants.Release(standing)`；使用 `decimal.Decimal` 定点数跟踪上次 `reportedCost` 与 `reportedTokens`，每轮扣减前值后仅发出本轮增量并剔除零消耗模型；`outcomeNothing` 自动销毁热进程无缝降级冷启动 `Run()`；`outcomeBroken` 补记 `UnreportedTokens()` 后报错退出。
 
 ### 2.2 `CodexRunner`
 
