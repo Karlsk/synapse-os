@@ -1,9 +1,11 @@
 package claude
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -303,6 +305,17 @@ func (r *ClaudeRunner) attempt(
 		}
 	}
 
+	scanErr := sc.Err()
+	if scanErr != nil && ctx.Err() == nil && !errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+		_ = proc.Kill()
+		sawTerminal = true
+		if errors.Is(scanErr, bufio.ErrTooLong) {
+			emitEvent(sink, req.SessionID, nextSeq(), model.EventError, "claude output line exceeded 16 MiB buffer limit")
+		} else {
+			emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("claude run failed: %v", scanErr))
+		}
+	}
+
 	<-stderrDone
 	exitCode, waitErr := proc.Wait()
 
@@ -312,7 +325,7 @@ func (r *ClaudeRunner) attempt(
 	if ctx.Err() != nil {
 		return retryNone, ctx.Err()
 	}
-	if turnCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("Agent timed out after %ds", int64(r.cfg.Timeout/time.Second)))
 		return retryNone, nil
 	}

@@ -1,6 +1,6 @@
 # spec 12 | Runtime Claude Adapter & WarmPool — Claude Code 执行器、stream-json 解析与进程内热池
 
-- **状态**：`draft`
+- **状态**：`已实施（commit 27ce8f8）`
 - **篇号顺序**：12（L1 执行运行时层，V1 第一 GA 执行适配器）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` 看板中的 `SA-12`
 - **预估工作量**：`2 人天`

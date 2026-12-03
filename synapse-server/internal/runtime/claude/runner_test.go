@@ -380,4 +380,37 @@ func TestClaudeRunnerDualSelfHealingAndUnreportedTokensOnTimeout(t *testing.T) {
 			t.Fatalf("expected timeout ERROR + unreported TOKENS, got events=%+v", events)
 		}
 	})
+
+	t.Run("stdout_scanner_error_kills_process_and_emits_error", func(t *testing.T) {
+		t.Parallel()
+		var handle *fakeProcHandle
+		fl := &fakeLauncher{
+			startFn: func(_ context.Context, _ spi.ProcessSpec) (spi.ProcessHandle, error) {
+				handle = &fakeProcHandle{
+					stdout: io.NopCloser(errReader{err: errors.New("broken stdout pipe")}),
+					stderr: io.NopCloser(strings.NewReader("")),
+					waitFn: func() (int, error) { return 0, nil },
+				}
+				return handle, nil
+			},
+		}
+
+		cr := claude.NewClaudeRunner(claude.Config{WarmEnabled: false}, fl, nil, nil, nil, nil, nil)
+		var events []model.AgentEvent
+		_ = cr.Run(tenantCtx(t, "acme"), model.AgentRunRequest{
+			SessionID: "sess-scan-err",
+			Prompt:    "hi",
+		}, func(ev model.AgentEvent) { events = append(events, ev) })
+
+		if handle == nil || !handle.killed.Load() {
+			t.Fatalf("expected proc.Kill() called on scanner error")
+		}
+		if len(events) != 1 || events[0].Type != model.EventError || !strings.Contains(events[0].Payload, "broken stdout pipe") {
+			t.Fatalf("events = %+v, want single EventError mentioning broken stdout pipe", events)
+		}
+	})
 }
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }

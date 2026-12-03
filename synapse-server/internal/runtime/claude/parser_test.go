@@ -127,8 +127,8 @@ func TestStreamParserErrorFallbackUsageFallbackAndUnreportedTokens(t *testing.T)
 	// Same msg_1 appears twice (multiple content blocks): latest snapshot (output=30) must win!
 	_, _ = p2.Parse([]byte(`{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":10}}}`))
 	_, _ = p2.Parse([]byte(`{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":30}}}`))
-	// Second API call msg_2 on same model adds to totals.
-	_, _ = p2.Parse([]byte(`{"type":"assistant","message":{"id":"msg_2","model":"claude-sonnet","usage":{"input_tokens":20,"cache_creation_input_tokens":15,"cache_creation":{"ephemeral_1h_input_tokens":7},"output_tokens":40}}}`))
+	// Second API call msg_2 on same model adds to totals (including thinking_tokens).
+	_, _ = p2.Parse([]byte(`{"type":"assistant","message":{"id":"msg_2","model":"claude-sonnet","usage":{"input_tokens":20,"cache_creation_input_tokens":15,"cache_creation":{"ephemeral_1h_input_tokens":7},"output_tokens":40,"output_tokens_details":{"thinking_tokens":18}}}}`))
 	// Side call msg_3 on haiku tracked separately.
 	_, _ = p2.Parse([]byte(`{"type":"assistant","message":{"id":"msg_3","model":"claude-haiku","usage":{"input_tokens":10,"output_tokens":5}}}`))
 
@@ -137,7 +137,7 @@ func TestStreamParserErrorFallbackUsageFallbackAndUnreportedTokens(t *testing.T)
 		t.Fatalf("UnreportedTokens count = %d, want 2: %+v", len(unrep), unrep)
 	}
 	if unrep[0].Model != "claude-sonnet" || unrep[0].Input != 120 || unrep[0].CacheRead != 50 ||
-		unrep[0].CacheWrite != 15 || unrep[0].CacheWrite1h != 7 || unrep[0].Output != 70 {
+		unrep[0].CacheWrite != 15 || unrep[0].CacheWrite1h != 7 || unrep[0].Output != 70 || unrep[0].Reasoning != 18 {
 		t.Fatalf("unrep[0] = %+v", unrep[0])
 	}
 	if unrep[1].Model != "claude-haiku" || unrep[1].Input != 10 || unrep[1].Output != 5 {

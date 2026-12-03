@@ -55,6 +55,8 @@ type keptClaude struct {
 	standingToken  string
 	proc           spi.ProcessHandle
 	lines          chan scanLine
+	stopRead       chan struct{}
+	readerDone     chan struct{}
 	stderrTail     *launcher.RollingTail
 	stderrDone     chan struct{}
 	exited         chan struct{}
@@ -72,11 +74,13 @@ func (k *keptClaude) alive() bool {
 
 func (k *keptClaude) closeGraceful(grace time.Duration) {
 	k.closeOnce.Do(func() {
+		close(k.stopRead)
 		_ = k.proc.Stdin().Close()
 		_ = k.proc.Terminate(grace)
 		_ = k.proc.Close()
 		<-k.exited
 		<-k.stderrDone
+		<-k.readerDone
 	})
 }
 
@@ -449,6 +453,8 @@ func (p *ClaudeWarmPool) start(ctx context.Context, key warmKey, req model.Agent
 		standingToken:  mcp.TokenIn(req.MCPConfig),
 		proc:           proc,
 		lines:          make(chan scanLine, 64),
+		stopRead:       make(chan struct{}),
+		readerDone:     make(chan struct{}),
 		stderrTail:     launcher.NewRollingTail(0),
 		stderrDone:     make(chan struct{}),
 		exited:         make(chan struct{}),
@@ -457,11 +463,16 @@ func (p *ClaudeWarmPool) start(ctx context.Context, key warmKey, req model.Agent
 	}
 
 	go func() {
+		defer close(k.readerDone)
 		defer close(k.lines)
 		sc := launcher.NewLineScanner(proc.Stdout(), launcher.DefaultScannerMaxLine)
 		for sc.Scan() {
 			raw := append([]byte(nil), sc.Bytes()...)
-			k.lines <- scanLine{data: raw}
+			select {
+			case k.lines <- scanLine{data: raw}:
+			case <-k.stopRead:
+				return
+			}
 		}
 	}()
 	go func() {

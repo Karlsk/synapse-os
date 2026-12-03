@@ -167,6 +167,9 @@ func (p *StreamParser) UnreportedTokens() []model.TokenUsage {
 			entry.usage.CacheWrite1h += max(int64(0), u.CacheCreation.Ephemeral1hInputTokens)
 		}
 		entry.usage.Output += max(int64(0), u.OutputTokens)
+		if u.OutputTokensDetails != nil {
+			entry.usage.Reasoning += max(int64(0), u.OutputTokensDetails.ThinkingTokens)
+		}
 	}
 	out := make([]model.TokenUsage, 0, len(order))
 	for _, m := range order {

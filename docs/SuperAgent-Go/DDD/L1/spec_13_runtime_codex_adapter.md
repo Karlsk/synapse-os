@@ -64,7 +64,7 @@ OpenAI Codex CLI（`codex exec --json`）是 SuperAgent V1 并列交付的第二
 | 3 | 同包单元测试套件（参数与防注入、MCP TOML 翻译、UUID 篡改防御、流解析与拆桶） | `internal/runtime/codex/{runner_test.go,parser_test.go}` | 新增 |
 | 4 | CLI 适配器扩展契约自动化校验套件（校验 `CodexRunner` 与示例 `JSONLineAdapter` 新扩展） | `internal/runtime/codex/adapter_contract_test.go` | 新增 |
 
-> **分层守卫约束**：`internal/runtime/codex` 仅允许导入 `internal/core/{domain,spi,apperror}`、`internal/infra/obs`、`internal/runtime/{launcher,runner,gateway}` 与 Go 标准库；**严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web`、`internal/runtime/claude` 或任何 Redis 依赖。
+> **分层守卫约束**：`internal/runtime/codex` 仅允许导入 `internal/core/{model,spi,tenant,apperror}`、`internal/infra/obs`、`internal/runtime/{launcher,runner,gateway}` 与 Go 标准库；**严禁导入** `internal/storage`、`internal/platform`、`internal/agent`、`internal/task`、`internal/web`、`internal/runtime/claude` 或任何 Redis 依赖。
 
 ---
 
@@ -92,9 +92,10 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/Karlsk/synapse-os/internal/core/domain"
+	"github.com/Karlsk/synapse-os/internal/core/model"
 	"github.com/Karlsk/synapse-os/internal/core/spi"
 	"github.com/Karlsk/synapse-os/internal/runtime/gateway"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -127,10 +128,10 @@ type CodexRunner struct {
 }
 
 func NewCodexRunner(cfg Config, l spi.ProcessLauncher, envPrep *gateway.EnvAssembler, logger *slog.Logger) *CodexRunner
-func (r *CodexRunner) Type() domain.AgentType
+func (r *CodexRunner) Type() model.AgentType
 func (r *CodexRunner) Capabilities() spi.RunnerCapabilities
-func (r *CodexRunner) Run(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
-func (r *CodexRunner) RunChat(ctx context.Context, req domain.AgentRunRequest, sink spi.EventSink) error
+func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
+func (r *CodexRunner) RunChat(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error
 
 // MCPServerSpec 描述从 Claude 形态 mcpConfig JSON 翻译出的单个 HTTP MCP 服务
 type MCPServerSpec struct {
@@ -145,16 +146,16 @@ func (s MCPServerSpec) TokenEnvVar() string // "SUPERAGENT_MCP_TOKEN_" + strings
 func ParseHTTPMCPServers(mcpConfig string) []MCPServerSpec
 
 // BuildPrompt 组装 stdin 提示词（freshThread=true 时拼入 Memory）
-func BuildPrompt(req domain.AgentRunRequest, freshThread bool) string
+func BuildPrompt(req model.AgentRunRequest, freshThread bool) string
 
 // --- StreamParser ---
 
 type StreamParser struct { /* announcedTools, threadID, lastMessage, finished, tokens[5] */ }
 
 func NewStreamParser() *StreamParser
-func (p *StreamParser) ParseLine(line []byte) ([]domain.AgentEvent, error) // 实现 spi.StreamParser
-func (p *StreamParser) Finish() []domain.AgentEvent
-func (p *StreamParser) Usage(fallbackModel string) ([]domain.TokenUsage, *float64)
+func (p *StreamParser) ParseLine(line []byte) ([]model.AgentEvent, error) // 实现 spi.StreamParser
+func (p *StreamParser) Finish() []model.AgentEvent
+func (p *StreamParser) Usage(fallbackModel string) ([]model.TokenUsage, *decimal.Decimal)
 func (p *StreamParser) ThreadID() string
 func (p *StreamParser) Finished() bool
 ```
@@ -162,7 +163,7 @@ func (p *StreamParser) Finished() bool
 ### 4.2 路由契约
 
 本篇不注册 HTTP 路由。通过 `CodexRunner.Capabilities()` 向上层与前端明确声明能力边界：
-- `Type: "CODEX"`、`CLIName: "codex"`、`SupportImages: true`、`SupportStdioMCP: false`、`SupportWarmPool: false`、`Maturity: "ga"`；
+- `Type: model.AgentTypeCodex`（`Type.CLIName() == "codex"`）、`SupportImages: true`、`SupportStdioMCP: false`、`SupportWarmPool: false`、`Maturity: "ga"`；
 - 前端与调度器据此向管理员/用户明确提示 STDIO MCP 连接器仅对 Claude 生效、Codex 仅透传 HTTP MCP 连接器。
 
 ### 4.3 错误语义
@@ -228,7 +229,7 @@ var (
 	}
 )
 
-func (r *CodexRunner) buildProcessSpec(req domain.AgentRunRequest, threadID string) (spi.ProcessSpec, []byte, error) {
+func (r *CodexRunner) buildProcessSpec(ctx context.Context, req model.AgentRunRequest, threadID string) (spi.ProcessSpec, []byte, error) {
 	if !validEfforts[r.cfg.DefaultReasoningEffort] {
 		return spi.ProcessSpec{}, nil, apperror.InvalidArg("Invalid reasoning effort: " + string(r.cfg.DefaultReasoningEffort))
 	}
@@ -285,8 +286,9 @@ func (r *CodexRunner) buildProcessSpec(req domain.AgentRunRequest, threadID stri
 	args = append(args, "-")
 
 	stdinPayload := []byte(BuildPrompt(req, threadID == ""))
+	companyID, _ := tenant.Require(ctx)
 	return spi.ProcessSpec{
-		CompanyID:    req.CompanyID,
+		CompanyID:    companyID,
 		OwnerUserID:  req.OwnerUserID,
 		Command:      r.cfg.Command,
 		Args:         args,
@@ -352,7 +354,7 @@ flowchart LR
 
 - [ ] `docs/SuperAgent-Go/DDD/README.md` 看板：合入后将 `SA-13` 状态更新为 `已实施（commit <sha>）`
 - [ ] `docs/SuperAgent-Go/03_核心抽象与插件化引擎_Runtime_MCP与ModelGateway.md` §2.2：同步 `DefaultReasoningEffort` 白名单映射与 8 项扩展契约说明
-- [ ] `configs/config.example.yaml`：补充 `runtime.codex.{command,timeout_seconds,reasoning_effort}` 配置项注释
+- [ ] `configs/config.example.yaml`：确认 `agent.codex.{command,timeout_seconds}`（若启用默认推理强度配置则同步扩展 `config.CodexConfig` 字段以兼容 `KnownFields(true)`）
 
 ---
 
