@@ -137,12 +137,13 @@ type ModelGateway interface {
    - **9 维 SHA-256 指纹**：对 `companyID`、`workspaceDir`、`model`、`systemPrompt`（不含 `memory`）、`allowedTools`、`skipPermissions`、`hasImages`、剥离平台自身 Bearer 的 `mcpConfig` 及 `endpoint(baseUrl/bearer/apiKey)` 计算 SHA-256，任一变化即销毁重建，仅更换每回合自身 MCP Token 不触发重建。
    - **Stand-In 令牌与定点差分计量**：回合起止自动执行 `grants.StandIn(standing, current)` / `defer grants.Release(standing)`；使用 `decimal.Decimal` 定点数跟踪上次 `reportedCost` 与 `reportedTokens`，每轮扣减前值后仅发出本轮增量并剔除零消耗模型；`outcomeNothing` 自动销毁热进程无缝降级冷启动 `Run()`；`outcomeBroken` 补记 `UnreportedTokens()` 后报错退出。
 
-### 2.2 `CodexRunner`
+### 2.2 `CodexRunner` 与新 CLI 适配器扩展契约
 
-- 通过 `ProcessLauncher` 执行 `codex exec --json --skip-git-repo-check`，支持 `-c model_provider="openai"`、`-c openai_base_url`、`-c mcp_servers.<name>.*` + `SUPERAGENT_MCP_TOKEN_<UPPER>` 环境变量传递 HTTP Bearer 令牌、`--image=<absPath>` 原生多图、`stdin` 每轮前置 `<system>...</system>`（仅首轮含记忆）。
-- 严格校验 `.superagent/codex-sessions/<sessionId>` 内的 `threadId` 符合 36 位 UUID 正则，阻断工作区篡改导致的命令行参数注入。
-- `CodexStreamParser` 解析 `thread.started` / `item.started|completed` / `turn.completed|failed`，按 `uncachedInput = max(0, totalInput - cacheRead - cacheWrite)` 拆分出不重叠的五维 `TokenUsage`。
+- 通过 `ProcessLauncher` + `gateway.EnvAssembler.ForCodex` 执行 `codex exec --json --skip-git-repo-check`，支持 `-c model_provider="openai"`、`-c openai_base_url`、白名单受控推理强度 `-c model_reasoning_effort`（`low`/`medium`/`high`/`xhigh`，默认空串不注入）、`-c mcp_servers.<name>.*` + `SUPERAGENT_MCP_TOKEN_<UPPER>` 环境变量传递 HTTP Bearer 令牌、`--image=<absPath>` 原生多图、`stdin` 每轮前置 `<system>...</system>`（仅首轮/新线程含记忆），拒绝 `-` 开头模型名防参数注入。
+- 严格校验 `.superagent/codex-sessions/<sessionId>`（目录 `0700` / 文件 `0600`、`tenant.SafeJoin` 防穿越）内的 `threadId` 符合 36 位 UUID 正则，阻断工作区篡改导致的命令行参数注入。
+- `CodexStreamParser` 解析 `thread.started` / `item.started|completed` / `turn.completed|failed` / 顶层 `error`（静默 `item.type=error` 配置警告），按 `uncachedInput = max(0, totalInput - cacheRead - cacheWrite)` 拆分出不重叠的五维 `TokenUsage`，绝不发射 `USAGE`。
 - **能力元数据声明**：`Capabilities()` 明确返回 `SupportImages: true, SupportStdioMCP: false, SupportWarmPool: false, Maturity: "ga"`，便于前端与日志清晰提示 STDIO 连接器仅对 Claude 生效。
+- **新 CLI 适配器 8 项扩展契约（`adapter_contract_test.go` 自动化验真）**：任何后续新增 CLI 适配器（复用 `runner.JSONLineRunner` 或直连 `spi.AgentRunner`）必须通过能力自描述一致、仅经 `ProcessLauncher` 启动、密钥零入 `argv`、`ctx` 取消即停且不发伪造 `RESULT`、`Seq` 严格单调递增、非零退出必报 `EventError`、Token 五维非负且零用不发、`RunnerRegistry` 零类型断言即插即用 8 项不变量校验。
 
 ---
 
