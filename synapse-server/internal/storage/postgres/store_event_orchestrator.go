@@ -368,9 +368,7 @@ func (s *inboxEventStore) Pending(ctx context.Context, owner string, priority mo
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 100
-	}
+	limit = clampLimit(limit, 100, 1000)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, owner, source, external_id, chat_id, chat_name, chat_type,
 		       thread_id, sender_id, sender_name, text, mentions_me, raw, priority,
@@ -393,9 +391,7 @@ func (s *inboxEventStore) Recent(ctx context.Context, owner string, limit int) (
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 100
-	}
+	limit = clampLimit(limit, 100, 1000)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, owner, source, external_id, chat_id, chat_name, chat_type,
 		       thread_id, sender_id, sender_name, text, mentions_me, raw, priority,
@@ -815,9 +811,7 @@ func (s *noticeStore) List(ctx context.Context, owner string, limit int) ([]mode
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampLimit(limit, 50, 1000)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, owner, notice_key, kind, state, title, body, actor,
 		       link_type, link_id, created_at, updated_at

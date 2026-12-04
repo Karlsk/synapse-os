@@ -46,7 +46,7 @@ func (c *Config) Validate() error {
 		if pf.raw != "" {
 			u, err := url.Parse(pf.raw)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				errs = append(errs, fmt.Errorf("%s is not a valid http(s) proxy url: %q", pf.name, pf.raw))
+				errs = append(errs, fmt.Errorf("%s is not a valid http(s) proxy url: %q", pf.name, redactProxyURL(pf.raw)))
 			}
 		}
 	}
@@ -77,5 +77,31 @@ func (c *Config) Validate() error {
 	if _, err := time.LoadLocation(c.SuperAgent.Timezone); err != nil {
 		errs = append(errs, fmt.Errorf("invalid superagent.timezone %q: %w", c.SuperAgent.Timezone, err))
 	}
+	if tz := strings.TrimSpace(c.Memory.Timezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			errs = append(errs, fmt.Errorf("invalid memory.timezone %q: %w", c.Memory.Timezone, err))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+func redactProxyURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		if _, hasPwd := u.User.Password(); hasPwd {
+			u.User = url.UserPassword(u.User.Username(), "***")
+			return strings.Replace(u.String(), "%2A%2A%2A", "***", 1)
+		}
+		return u.String()
+	}
+	// Fallback redaction for malformed URLs that still embed user:pass@host.
+	if schemeIdx := strings.Index(raw, "://"); schemeIdx >= 0 {
+		rest := raw[schemeIdx+3:]
+		if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+			userInfo := rest[:atIdx]
+			if colonIdx := strings.IndexByte(userInfo, ':'); colonIdx >= 0 {
+				return raw[:schemeIdx+3] + userInfo[:colonIdx+1] + "***" + rest[atIdx:]
+			}
+		}
+	}
+	return raw
 }

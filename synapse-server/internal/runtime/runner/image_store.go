@@ -35,7 +35,8 @@ var (
 	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	pngMagic    = []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
 	jpegMagic   = []byte{0xFF, 0xD8, 0xFF}
-	gifMagic    = []byte{'G', 'I', 'F', '8'}
+	gif87Magic  = []byte("GIF87a")
+	gif89Magic  = []byte("GIF89a")
 	riffMagic   = []byte{'R', 'I', 'F', 'F'}
 	webpMagic   = []byte{'W', 'E', 'B', 'P'}
 )
@@ -86,9 +87,17 @@ func (s *ImageAttachmentStore) Save(ctx context.Context, ownerID, messageID stri
 		return nil, apperror.InvalidArg(fmt.Sprintf("At most %d images per message", MaxImages))
 	}
 
+	// Allow ~4% whitespace slack for standard 76-char MIME line-wrapped base64;
+	// exact decoded byte size is still enforced immediately after decoding.
+	encodedMax := base64.StdEncoding.EncodedLen(MaxImageBytes)
+	maxEncodedLen := encodedMax + encodedMax/24 + 8
 	decoded := make([][]byte, 0, len(uploads))
 	types := make([]string, 0, len(uploads))
 	for _, u := range uploads {
+		// Reject oversized base64 strings before allocating the decoded buffer.
+		if len(u.Data) > maxEncodedLen {
+			return nil, apperror.InvalidArg(fmt.Sprintf("Image exceeds %d MB", MaxImageBytes/1024/1024))
+		}
 		raw, err := base64.StdEncoding.DecodeString(u.Data)
 		if err != nil {
 			return nil, apperror.InvalidArg("Image is not valid base64")
@@ -281,7 +290,10 @@ func (s *ImageAttachmentStore) CleanupTempFiles(ctx context.Context, maxAge time
 			return nil
 		}
 		if info.ModTime().Before(cutoff) {
-			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := os.Remove(path); rmErr != nil {
+				if os.IsNotExist(rmErr) {
+					return nil
+				}
 				return rmErr
 			}
 			removed++
@@ -300,7 +312,7 @@ func SniffImage(b []byte) (mediaType string, ok bool) {
 	if bytes.HasPrefix(b, jpegMagic) {
 		return "image/jpeg", true
 	}
-	if bytes.HasPrefix(b, gifMagic) {
+	if bytes.HasPrefix(b, gif87Magic) || bytes.HasPrefix(b, gif89Magic) {
 		return "image/gif", true
 	}
 	if len(b) >= 12 && bytes.HasPrefix(b, riffMagic) && bytes.Equal(b[8:12], webpMagic) {

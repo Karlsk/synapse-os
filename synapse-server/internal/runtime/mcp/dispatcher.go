@@ -99,7 +99,7 @@ func (d *McpDispatcher) HandleRPC(ctx context.Context, authHeader string, rawBod
 				slog.String("method", req.Method),
 				slog.String("err", callErr.Error()),
 			)
-			return http.StatusOK, marshalRPCError(trimmedID, -32603, "Internal error: "+callErr.Error())
+			return http.StatusOK, marshalRPCError(trimmedID, -32603, "Internal error")
 		}
 		return http.StatusOK, marshalRPCResult(trimmedID, textContent(res.Text, res.Error))
 	default:
@@ -157,16 +157,17 @@ func isToolFacingError(err error) bool {
 	if errors.As(err, &toolErr) {
 		return true
 	}
+	var unreadMat *apperror.UnreadableMaterialsError
+	if errors.As(err, &unreadMat) {
+		return true
+	}
+	var unreadLink *apperror.UnreadableLinkError
+	if errors.As(err, &unreadLink) {
+		return true
+	}
 	var appErr *apperror.AppError
 	if errors.As(err, &appErr) {
-		switch appErr.Code {
-		case apperror.CodeInvalidArgument,
-			apperror.CodeNotFound,
-			apperror.CodeForbidden,
-			apperror.CodeConflict,
-			apperror.CodeBusy:
-			return true
-		}
+		return appErr.Code != apperror.CodeInternal
 	}
 	return false
 }

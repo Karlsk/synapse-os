@@ -5,6 +5,8 @@ import (
 	"crypto/cipher"
 	"fmt"
 	"strings"
+
+	"github.com/Karlsk/synapse-os/internal/core/tenant"
 )
 
 func (c *SecretCipher) openMaster(sealedB64 string, aad []byte) (plain string, usedPrev bool, err error) {
@@ -53,53 +55,62 @@ func (c *SecretCipher) RewrapCompanyDEK(ctx context.Context, companyID string) (
 	if c.store == nil {
 		return false, nil
 	}
-	c.dekMu.Lock()
-	defer c.dekMu.Unlock()
+	startGen := c.dekGen.Load()
+	v, err, _ := c.dekGroup.Do("rewrap:"+companyID, func() (any, error) {
+		dekCtx, cancel := context.WithTimeout(tenant.Detach(ctx), dekStoreTimeout)
+		defer cancel()
 
-	stored, exists, err := c.store.GetDataKeyCipher(ctx, companyID)
-	if err != nil {
-		return false, err
-	}
-	if !exists {
-		return false, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
-	}
-	if stored == "" {
-		return false, nil
-	}
-	if !strings.HasPrefix(stored, prefixMaster) {
-		return false, ErrInvalidCiphertext
-	}
+		stored, exists, err := c.store.GetDataKeyCipher(dekCtx, companyID)
+		if err != nil {
+			return false, err
+		}
+		if !exists {
+			return false, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
+		}
+		if stored == "" {
+			return false, nil
+		}
+		if !strings.HasPrefix(stored, prefixMaster) {
+			return false, ErrInvalidCiphertext
+		}
 
-	aad := []byte("company:" + companyID)
-	b64DEK, usedPrev, err := c.openMaster(stored[len(prefixMaster):], aad)
-	if err != nil {
-		return false, err
-	}
-	if !usedPrev {
-		return false, nil
-	}
-	rawDEK, err := decodeKey32(b64DEK)
-	if err != nil {
-		return false, ErrDecryptFailed
-	}
+		aad := []byte("company:" + companyID)
+		b64DEK, usedPrev, err := c.openMaster(stored[len(prefixMaster):], aad)
+		if err != nil {
+			return false, err
+		}
+		if !usedPrev {
+			return false, nil
+		}
+		rawDEK, err := decodeKey32(b64DEK)
+		if err != nil {
+			return false, ErrDecryptFailed
+		}
 
-	c.mu.RLock()
-	active := c.masterAEAD
-	c.mu.RUnlock()
+		c.mu.RLock()
+		active := c.masterAEAD
+		c.mu.RUnlock()
 
-	resealed, err := sealAEAD(active, b64DEK, aad)
+		resealed, err := sealAEAD(active, b64DEK, aad)
+		if err != nil {
+			return false, err
+		}
+		if err := c.store.SaveDataKeyCipher(dekCtx, companyID, prefixMaster+resealed); err != nil {
+			return false, err
+		}
+		aead, err := newGCM(rawDEK)
+		if err != nil {
+			return false, err
+		}
+		if c.dekGen.Load() == startGen {
+			c.dekCache.Store(companyID, aead)
+		}
+		return true, nil
+	})
 	if err != nil {
 		return false, err
 	}
-	if err := c.store.SaveDataKeyCipher(ctx, companyID, prefixMaster+resealed); err != nil {
-		return false, err
-	}
-	aead, err := newGCM(rawDEK)
-	if err != nil {
-		return false, err
-	}
-	c.dekCache.Store(companyID, aead)
-	return true, nil
+	return v.(bool), nil
 }
 
 // ReencryptPlatformSecret idempotently re-encrypts a "v1:" platform ciphertext
@@ -134,6 +145,7 @@ func (c *SecretCipher) ReencryptPlatformSecret(_ context.Context, stored string)
 // InvalidateCompanyCache evicts the cached DEK for companyID, or clears all
 // cached DEKs when companyID is empty.
 func (c *SecretCipher) InvalidateCompanyCache(companyID string) {
+	c.dekGen.Add(1)
 	if companyID == "" {
 		c.dekCache.Clear()
 		return

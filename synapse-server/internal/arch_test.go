@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -79,7 +80,7 @@ func TestArchitectureGuard(t *testing.T) {
 				return err
 			}
 			srcRelPkg := filepath.ToSlash(filepath.Dir(relFile))
-			fileAST, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			fileAST, err := parser.ParseFile(fset, path, nil, 0)
 			if err != nil {
 				t.Errorf("parse %s: %v", relFile, err)
 				return nil
@@ -94,6 +95,9 @@ func TestArchitectureGuard(t *testing.T) {
 				if violation := checkImport(srcRelPkg, impPath); violation != "" {
 					t.Errorf("%s: %s", relFile, violation)
 				}
+			}
+			for _, v := range checkBareHTTPClient(srcRelPkg, fileAST) {
+				t.Errorf("%s: %s", relFile, v)
 			}
 			return nil
 		})
@@ -205,6 +209,30 @@ func TestArchRulesDetectViolations(t *testing.T) {
 			source:    `package memcache; import _ "github.com/redis/go-redis/v9"`,
 			wantRule:  "Rule 6",
 		},
+		{
+			name:      "Rule6_clickhouse_gorm_di_imports",
+			srcRelPkg: "internal/storage/postgres",
+			source:    `package postgres; import _ "gorm.io/gorm"`,
+			wantRule:  "Rule 6",
+		},
+		{
+			name:      "Rule2_infra_imports_core_model",
+			srcRelPkg: "internal/infra/db",
+			source:    `package db; import _ "github.com/Karlsk/synapse-os/internal/core/model"`,
+			wantRule:  "Rule 2",
+		},
+		{
+			name:      "Rule4_runtime_imports_database_sql",
+			srcRelPkg: "internal/runtime/mcp",
+			source:    `package mcp; import _ "database/sql"`,
+			wantRule:  "Rule 4",
+		},
+		{
+			name:      "Rule4_platform_imports_gin",
+			srcRelPkg: "internal/platform/auth",
+			source:    `package auth; import _ "github.com/gin-gonic/gin"`,
+			wantRule:  "Rule 4",
+		},
 	}
 
 	fset := token.NewFileSet()
@@ -229,10 +257,43 @@ func TestArchRulesDetectViolations(t *testing.T) {
 		})
 	}
 
-	// Verify go.mod Rule 6 catches Redis drivers.
-	fakeGoMod := "module github.com/Karlsk/synapse-os\n\nrequire (\n\tgithub.com/redis/go-redis/v9 v9.7.0\n)\n"
-	if violations := checkGoMod(fakeGoMod); len(violations) == 0 {
-		t.Fatalf("expected checkGoMod to detect github.com/redis/go-redis/v9")
+	// Verify bare http.Client / http.DefaultClient / http.Get guard catches violations outside httpclient.
+	bareHTTPCases := []struct {
+		name string
+		src  string
+	}{
+		{"composite_client", `package x; import "net/http"; var c = &http.Client{}`},
+		{"default_client", `package x; import "net/http"; var c = http.DefaultClient`},
+		{"http_get", `package x; import "net/http"; func f() { _, _ = http.Get("https://example.com") }`},
+		{"aliased_http_post", `package x; import h "net/http"; func f() { _, _ = h.Post("https://example.com", "", nil) }`},
+	}
+	for _, tc := range bareHTTPCases {
+		t.Run("Rule7_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			astFile, err := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
+			if err != nil {
+				t.Fatalf("parse fixture: %v", err)
+			}
+			if vs := checkBareHTTPClient("internal/runtime/mcp", astFile); len(vs) == 0 {
+				t.Fatalf("expected Rule 7 violation for %s, got none", tc.name)
+			}
+			if vs := checkBareHTTPClient("internal/infra/httpclient", astFile); len(vs) != 0 {
+				t.Fatalf("httpclient should be exempt from Rule 7, got %v", vs)
+			}
+		})
+	}
+
+	// Verify go.mod Rule 6 catches Redis, ClickHouse, ORM, and reflection DI modules.
+	for _, mod := range []string{
+		"github.com/redis/go-redis/v9",
+		"github.com/ClickHouse/clickhouse-go/v2",
+		"gorm.io/gorm",
+		"go.uber.org/fx",
+	} {
+		fakeGoMod := "module github.com/Karlsk/synapse-os\n\nrequire (\n\t" + mod + " v1.0.0\n)\n"
+		if violations := checkGoMod(fakeGoMod); len(violations) == 0 {
+			t.Fatalf("expected checkGoMod to detect %s", mod)
+		}
 	}
 
 	// Verify sanctioned imports remain allowed.
@@ -256,28 +317,13 @@ func TestArchRulesDetectViolations(t *testing.T) {
 }
 
 func checkImport(srcRelPkg, impPath string) string {
-	// Rule 6: Zero Redis anywhere in repository.
-	if isRedisPath(impPath) {
-		return "Rule 6 (zero Redis): forbidden Redis import " + impPath
+	// Rule 6: Zero Redis, ClickHouse, heavy ORM, or reflection DI anywhere in repository.
+	if reason := forbiddenDependencyReason(impPath); reason != "" {
+		return "Rule 6 (" + reason + "): forbidden import " + impPath
 	}
 
-	// Rule 4: pgx / goose restricted to internal/infra/db, internal/storage/postgres, cmd/synapse-server.
-	if isDBDriverImport(impPath) {
-		if !isPkgOrSub(srcRelPkg, "internal/infra/db") &&
-			!isPkgOrSub(srcRelPkg, "internal/storage/postgres") &&
-			!isPkgOrSub(srcRelPkg, "cmd/synapse-server") {
-			return "Rule 4 (DB driver isolation): " + srcRelPkg + " MUST NOT import " + impPath
-		}
-	}
-
-	// Rule 5: os/exec restricted strictly to internal/runtime/launcher.
-	if impPath == "os/exec" {
-		if !isPkgOrSub(srcRelPkg, "internal/runtime/launcher") {
-			return "Rule 5 (subprocess isolation): " + srcRelPkg + " MUST NOT import os/exec directly"
-		}
-	}
-
-	// Rule 2: L0 core purity & sub-DAG.
+	// Rule 2: L0 core & infra purity & sub-DAG (checked before Rule 4 so L0 core
+	// violations report Rule 2 specifically).
 	if isPkgOrSub(srcRelPkg, "internal/core/apperror") {
 		if strings.HasPrefix(impPath, modulePrefix) {
 			return "Rule 2 (L0 apperror purity): internal/core/apperror MUST NOT import internal package " + impPath
@@ -295,9 +341,40 @@ func checkImport(srcRelPkg, impPath string) string {
 			}
 		}
 	}
+	if isPkgOrSub(srcRelPkg, "internal/infra") && strings.HasPrefix(impPath, modulePrefix+"internal/core") {
+		relTarget := strings.TrimPrefix(impPath, modulePrefix)
+		if !isPkgOrSub(relTarget, "internal/core/apperror") && !isPkgOrSub(relTarget, "internal/core/egress") {
+			return "Rule 2 (L0 infra purity): " + srcRelPkg + " MUST NOT import domain contract " + relTarget
+		}
+	}
+
+	// Rule 4: pgx / goose / database/sql restricted to internal/infra/db, internal/storage/postgres, cmd/synapse-server;
+	// Gin restricted to internal/web and cmd/synapse-server.
+	if isDBDriverImport(impPath) || impPath == "database/sql" {
+		if !isPkgOrSub(srcRelPkg, "internal/infra/db") &&
+			!isPkgOrSub(srcRelPkg, "internal/storage/postgres") &&
+			!isPkgOrSub(srcRelPkg, "cmd/synapse-server") {
+			return "Rule 4 (DB driver isolation): " + srcRelPkg + " MUST NOT import " + impPath
+		}
+	}
+	if impPath == "github.com/gin-gonic/gin" || strings.HasPrefix(impPath, "github.com/gin-gonic/gin/") {
+		if !isPkgOrSub(srcRelPkg, "internal/web") && !isPkgOrSub(srcRelPkg, "cmd/synapse-server") {
+			return "Rule 4 (web framework isolation): " + srcRelPkg + " MUST NOT import " + impPath
+		}
+	}
+
+	// Rule 5: os/exec restricted strictly to internal/runtime/launcher.
+	if impPath == "os/exec" {
+		if !isPkgOrSub(srcRelPkg, "internal/runtime/launcher") {
+			return "Rule 5 (subprocess isolation): " + srcRelPkg + " MUST NOT import os/exec directly"
+		}
+	}
 
 	// Rules 1 & 3: L0-L5 unidirectional layering and universal L1-L5 same-layer module isolation.
-	if strings.HasPrefix(srcRelPkg, "internal/") && strings.HasPrefix(impPath, modulePrefix+"internal/") {
+	if (srcRelPkg == "internal" || strings.HasPrefix(srcRelPkg, "internal/")) && strings.HasPrefix(impPath, modulePrefix+"internal/") {
+		if srcRelPkg == "internal" {
+			return "Rule 1 (unknown layer): production files must not live directly in internal/"
+		}
 		srcTop := topInternalPkg(srcRelPkg)
 		dstRel := strings.TrimPrefix(impPath, modulePrefix)
 		dstTop := topInternalPkg(dstRel)
@@ -321,6 +398,51 @@ func checkImport(srcRelPkg, impPath string) string {
 	return ""
 }
 
+// checkBareHTTPClient enforces AGENTS.md Rule 4: all outbound HTTP clients must
+// go through internal/infra/httpclient rather than bare net/http clients.
+func checkBareHTTPClient(srcRelPkg string, fileAST *ast.File) []string {
+	if isPkgOrSub(srcRelPkg, "internal/infra/httpclient") || isPkgOrSub(srcRelPkg, "internal/core/egress") {
+		return nil
+	}
+	httpAliases := make(map[string]bool)
+	for _, imp := range fileAST.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || p != "net/http" {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name != "_" && imp.Name.Name != "." {
+				httpAliases[imp.Name.Name] = true
+			}
+		} else {
+			httpAliases["http"] = true
+		}
+	}
+	if len(httpAliases) == 0 {
+		return nil
+	}
+	var violations []string
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			if sel, ok := node.Type.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && httpAliases[id.Name] && sel.Sel.Name == "Client" {
+					violations = append(violations, "Rule 7 (outbound HTTP isolation): "+srcRelPkg+" MUST NOT construct bare http.Client (use internal/infra/httpclient)")
+				}
+			}
+		case *ast.SelectorExpr:
+			if id, ok := node.X.(*ast.Ident); ok && httpAliases[id.Name] {
+				switch node.Sel.Name {
+				case "DefaultClient", "Get", "Post", "PostForm", "Head":
+					violations = append(violations, "Rule 7 (outbound HTTP isolation): "+srcRelPkg+" MUST NOT use http."+node.Sel.Name+" (use internal/infra/httpclient)")
+				}
+			}
+		}
+		return true
+	})
+	return violations
+}
+
 func checkGoMod(content string) []string {
 	var violations []string
 	for line := range strings.SplitSeq(content, "\n") {
@@ -336,8 +458,8 @@ func checkGoMod(content string) []string {
 		if modPath == "require" && len(fields) >= 2 {
 			modPath = fields[1]
 		}
-		if isRedisPath(modPath) {
-			violations = append(violations, "Rule 6 (zero Redis): forbidden Redis module in go.mod: "+modPath)
+		if reason := forbiddenDependencyReason(modPath); reason != "" {
+			violations = append(violations, "Rule 6 ("+reason+"): forbidden module in go.mod: "+modPath)
 		}
 	}
 	return violations
@@ -368,6 +490,41 @@ func isForbiddenCoreExternal(impPath string) bool {
 		impPath == "github.com/gin-gonic/gin" ||
 		strings.HasPrefix(impPath, "github.com/gin-gonic/gin/") ||
 		isDBDriverImport(impPath)
+}
+
+func forbiddenDependencyReason(p string) string {
+	if isRedisPath(p) {
+		return "zero Redis"
+	}
+	lower := strings.ToLower(p)
+	for _, f := range []string{
+		"github.com/clickhouse/clickhouse-go",
+		"github.com/mailru/go-clickhouse",
+	} {
+		if strings.Contains(lower, f) {
+			return "zero ClickHouse"
+		}
+	}
+	for _, f := range []string{
+		"gorm.io/",
+		"entgo.io/",
+		"github.com/uptrace/bun",
+		"github.com/jmoiron/sqlx",
+	} {
+		if strings.Contains(lower, f) {
+			return "zero ORM"
+		}
+	}
+	for _, f := range []string{
+		"go.uber.org/fx",
+		"go.uber.org/dig",
+		"github.com/samber/do",
+	} {
+		if strings.Contains(lower, f) {
+			return "zero reflection DI"
+		}
+	}
+	return ""
 }
 
 func isRedisPath(p string) bool {

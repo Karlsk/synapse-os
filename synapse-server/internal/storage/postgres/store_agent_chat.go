@@ -565,9 +565,7 @@ func (s *agentLogStore) List(ctx context.Context, agentID, category string, limi
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 100
-	}
+	limit = clampLimit(limit, 100, 1000)
 	cat := strings.TrimSpace(category)
 	var rows pgx.Rows
 	if cat == "" {
@@ -744,14 +742,26 @@ func (s *chatStore) ListSessionsByAgent(ctx context.Context, agentID string) ([]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.q(ctx).Query(ctx, `
-		SELECT id, title, agent_type, agent_session_id, workspace_dir, agent_id,
-		       status, created_at, updated_at, model, reason, cli_restarts
-		  FROM chat_session
-		 WHERE company_id = $1 AND agent_id = $2
-		 ORDER BY updated_at DESC`,
-		cid, agentID,
-	)
+	var rows pgx.Rows
+	if agentID != "" {
+		rows, err = s.q(ctx).Query(ctx, `
+			SELECT id, title, agent_type, agent_session_id, workspace_dir, agent_id,
+			       status, created_at, updated_at, model, reason, cli_restarts
+			  FROM chat_session
+			 WHERE company_id = $1 AND agent_id <> '' AND agent_id = $2
+			 ORDER BY updated_at DESC`,
+			cid, agentID,
+		)
+	} else {
+		rows, err = s.q(ctx).Query(ctx, `
+			SELECT id, title, agent_type, agent_session_id, workspace_dir, agent_id,
+			       status, created_at, updated_at, model, reason, cli_restarts
+			  FROM chat_session
+			 WHERE company_id = $1 AND agent_id = $2
+			 ORDER BY updated_at DESC`,
+			cid, agentID,
+		)
+	}
 	if err != nil {
 		return nil, db.MapError("chat.list_sessions_by_agent", err)
 	}
@@ -895,9 +905,7 @@ func (s *chatStore) ListEventsAfter(ctx context.Context, sessionID string, after
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > 1000 {
-		limit = 500
-	}
+	limit = clampLimit(limit, 500, 1000)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, session_id, message_id, seq, type, payload, created_at
 		  FROM agent_event

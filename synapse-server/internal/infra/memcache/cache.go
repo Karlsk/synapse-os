@@ -15,7 +15,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const defaultCacheShards = 32
+const (
+	defaultCacheShards     = 32
+	defaultCacheMaxEntries = 100_000
+	defaultLoadTimeout     = 60 * time.Second
+)
 
 // CacheOptions configures a ShardedCache instance.
 type CacheOptions struct {
@@ -71,16 +75,17 @@ func NewShardedCache[K comparable, V any](opts CacheOptions) *ShardedCache[K, V]
 	}
 	shardCount = nextPow2(shardCount)
 
-	maxPerShard := 0
-	if opts.MaxEntries > 0 {
-		// Ensure shardCount <= MaxEntries so maxPerShard >= 1 and total <= MaxEntries.
-		for shardCount > 1 && opts.MaxEntries < shardCount {
-			shardCount >>= 1
-		}
-		maxPerShard = opts.MaxEntries / shardCount
-		if maxPerShard < 1 {
-			maxPerShard = 1
-		}
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultCacheMaxEntries
+	}
+	// Ensure shardCount <= maxEntries so maxPerShard >= 1 and total <= maxEntries.
+	for shardCount > 1 && maxEntries < shardCount {
+		shardCount >>= 1
+	}
+	maxPerShard := maxEntries / shardCount
+	if maxPerShard < 1 {
+		maxPerShard = 1
 	}
 
 	shards := make([]*cacheShard[K, V], shardCount)
@@ -202,12 +207,20 @@ func (c *ShardedCache[K, V]) GetOrLoad(
 	sfKey := singleflightKey(key)
 	// Detach single-caller cancellation so one caller aborting mid-flight does not
 	// fail sibling callers coalesced onto the same singleflight execution, while
-	// preserving context values (tenant/request metadata).
-	loadCtx := context.WithoutCancel(ctx)
-	ch := c.sf.DoChan(sfKey, func() (any, error) {
+	// preserving context values and enforcing a bounded fallback timeout so a
+	// hung loader cannot leak goroutines indefinitely.
+	ch := c.sf.DoChan(sfKey, func() (resVal any, resErr error) {
 		if v, ok := c.Get(key); ok {
 			return v, nil
 		}
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLoadTimeout)
+		defer cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				resVal = zero
+				resErr = fmt.Errorf("memcache: loader panic: %v", r)
+			}
+		}()
 		val, err := loader(loadCtx)
 		if err != nil {
 			return zero, err
@@ -223,7 +236,8 @@ func (c *ShardedCache[K, V]) GetOrLoad(
 		if res.Err != nil {
 			return zero, res.Err
 		}
-		return res.Val.(V), nil
+		v, _ := res.Val.(V)
+		return v, nil
 	}
 }
 
@@ -340,7 +354,7 @@ func singleflightKey[K comparable](key K) string {
 	if s, ok := any(key).(string); ok {
 		return s
 	}
-	return fmt.Sprintf("%T:%v", key, key)
+	return fmt.Sprintf("%T:%#v", key, key)
 }
 
 func nextPow2(n int) int {

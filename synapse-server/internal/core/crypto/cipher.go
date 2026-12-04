@@ -17,16 +17,20 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Karlsk/synapse-os/internal/core/tenant"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	prefixMaster   = "v1:"
-	prefixTenant   = "v2:"
-	keySize        = 32
-	nonceSize      = 12
-	defaultKeyFile = "./data/secret.key"
+	prefixMaster    = "v1:"
+	prefixTenant    = "v2:"
+	keySize         = 32
+	nonceSize       = 12
+	defaultKeyFile  = "./data/secret.key"
+	dekStoreTimeout = 15 * time.Second
 )
 
 var (
@@ -65,7 +69,8 @@ type SecretCipher struct {
 	previousAEADs []cipher.AEAD
 	store         CompanyKeyStore
 
-	dekMu    sync.Mutex
+	dekGroup singleflight.Group
+	dekGen   atomic.Uint64
 	dekCache sync.Map // companyID (string) -> cipher.AEAD
 }
 
@@ -130,21 +135,23 @@ func NewSecretCipher(opts Options) (*SecretCipher, error) {
 }
 
 // Encrypt seals plain using the active tenant's DEK ("v2:<companyID>:<b64>"
-// with AAD=companyID) when Store is configured and ctx carries a tenant, or
-// falls back to the platform master KEK ("v1:<b64>" with AAD=nil) otherwise.
+// with AAD=companyID) when ctx carries a tenant (failing closed if Store is
+// nil), or uses the platform master KEK ("v1:<b64>" with AAD=nil) when ctx has
+// no tenant.
 func (c *SecretCipher) Encrypt(ctx context.Context, plain string) (string, error) {
-	if c.store != nil {
-		if companyID, ok := tenant.Optional(ctx); ok {
-			dek, err := c.getOrCreateDEK(ctx, companyID)
-			if err != nil {
-				return "", err
-			}
-			sealed, err := sealAEAD(dek, plain, []byte(companyID))
-			if err != nil {
-				return "", err
-			}
-			return prefixTenant + companyID + ":" + sealed, nil
+	if companyID, ok := tenant.Optional(ctx); ok {
+		if c.store == nil {
+			return "", ErrCrossTenantSecret
 		}
+		dek, err := c.getOrCreateDEK(ctx, companyID)
+		if err != nil {
+			return "", err
+		}
+		sealed, err := sealAEAD(dek, plain, []byte(companyID))
+		if err != nil {
+			return "", err
+		}
+		return prefixTenant + companyID + ":" + sealed, nil
 	}
 
 	c.mu.RLock()
@@ -211,29 +218,39 @@ func (c *SecretCipher) getDEK(ctx context.Context, companyID string) (cipher.AEA
 		return v.(cipher.AEAD), nil
 	}
 
-	c.dekMu.Lock()
-	defer c.dekMu.Unlock()
+	// Detach caller DB transaction & HTTP cancel so DEK reads/writes never
+	// hold global locks or cache uncommitted DEKs from rolled-back transactions.
+	startGen := c.dekGen.Load()
+	v, err, _ := c.dekGroup.Do("get:"+companyID, func() (any, error) {
+		if cached, ok := c.dekCache.Load(companyID); ok {
+			return cached, nil
+		}
+		dekCtx, cancel := context.WithTimeout(tenant.Detach(ctx), dekStoreTimeout)
+		defer cancel()
 
-	if v, ok := c.dekCache.Load(companyID); ok {
-		return v.(cipher.AEAD), nil
-	}
-
-	stored, exists, err := c.store.GetDataKeyCipher(ctx, companyID)
+		stored, exists, err := c.store.GetDataKeyCipher(dekCtx, companyID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
+		}
+		if stored == "" {
+			return nil, ErrDecryptFailed
+		}
+		aead, err := c.unwrapDEK(companyID, stored)
+		if err != nil {
+			return nil, err
+		}
+		if c.dekGen.Load() == startGen {
+			c.dekCache.Store(companyID, aead)
+		}
+		return aead, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if !exists {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
-	}
-	if stored == "" {
-		return nil, ErrDecryptFailed
-	}
-	aead, err := c.unwrapDEK(companyID, stored)
-	if err != nil {
-		return nil, err
-	}
-	c.dekCache.Store(companyID, aead)
-	return aead, nil
+	return v.(cipher.AEAD), nil
 }
 
 func (c *SecretCipher) getOrCreateDEK(ctx context.Context, companyID string) (cipher.AEAD, error) {
@@ -241,52 +258,62 @@ func (c *SecretCipher) getOrCreateDEK(ctx context.Context, companyID string) (ci
 		return v.(cipher.AEAD), nil
 	}
 
-	c.dekMu.Lock()
-	defer c.dekMu.Unlock()
+	startGen := c.dekGen.Load()
+	v, err, _ := c.dekGroup.Do("init:"+companyID, func() (any, error) {
+		if cached, ok := c.dekCache.Load(companyID); ok {
+			return cached, nil
+		}
+		dekCtx, cancel := context.WithTimeout(tenant.Detach(ctx), dekStoreTimeout)
+		defer cancel()
 
-	if v, ok := c.dekCache.Load(companyID); ok {
-		return v.(cipher.AEAD), nil
-	}
-
-	stored, exists, err := c.store.GetDataKeyCipher(ctx, companyID)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
-	}
-	if stored != "" {
-		aead, err := c.unwrapDEK(companyID, stored)
+		stored, exists, err := c.store.GetDataKeyCipher(dekCtx, companyID)
 		if err != nil {
 			return nil, err
 		}
-		c.dekCache.Store(companyID, aead)
+		if !exists {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownCompany, companyID)
+		}
+		if stored != "" {
+			aead, err := c.unwrapDEK(companyID, stored)
+			if err != nil {
+				return nil, err
+			}
+			if c.dekGen.Load() == startGen {
+				c.dekCache.Store(companyID, aead)
+			}
+			return aead, nil
+		}
+
+		rawDEK := make([]byte, keySize)
+		if _, err := io.ReadFull(rand.Reader, rawDEK); err != nil {
+			return nil, fmt.Errorf("generate company DEK: %w", err)
+		}
+		b64DEK := base64.StdEncoding.EncodeToString(rawDEK)
+
+		c.mu.RLock()
+		active := c.masterAEAD
+		c.mu.RUnlock()
+
+		sealed, err := sealAEAD(active, b64DEK, []byte("company:"+companyID))
+		if err != nil {
+			return nil, err
+		}
+		if err := c.store.SaveDataKeyCipher(dekCtx, companyID, prefixMaster+sealed); err != nil {
+			return nil, err
+		}
+		aead, err := newGCM(rawDEK)
+		if err != nil {
+			return nil, err
+		}
+		if c.dekGen.Load() == startGen {
+			c.dekCache.Store(companyID, aead)
+		}
 		return aead, nil
-	}
-
-	rawDEK := make([]byte, keySize)
-	if _, err := io.ReadFull(rand.Reader, rawDEK); err != nil {
-		return nil, fmt.Errorf("generate company DEK: %w", err)
-	}
-	b64DEK := base64.StdEncoding.EncodeToString(rawDEK)
-
-	c.mu.RLock()
-	active := c.masterAEAD
-	c.mu.RUnlock()
-
-	sealed, err := sealAEAD(active, b64DEK, []byte("company:"+companyID))
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := c.store.SaveDataKeyCipher(ctx, companyID, prefixMaster+sealed); err != nil {
-		return nil, err
-	}
-	aead, err := newGCM(rawDEK)
-	if err != nil {
-		return nil, err
-	}
-	c.dekCache.Store(companyID, aead)
-	return aead, nil
+	return v.(cipher.AEAD), nil
 }
 
 func (c *SecretCipher) unwrapDEK(companyID, stored string) (cipher.AEAD, error) {
@@ -350,10 +377,24 @@ func loadOrCreateKeyFile(keyFile string) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("close temp key file: %w", err)
 	}
-	if err := os.Rename(tmpPath, keyFile); err != nil {
-		return "", fmt.Errorf("install key file %q: %w", keyFile, err)
+	// Use os.Link so concurrent first-boot processes never silently overwrite
+	// each other's generated master key; on ErrExist, re-read the winning key.
+	if err := os.Link(tmpPath, keyFile); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			data, rerr := os.ReadFile(keyFile)
+			if rerr != nil {
+				return "", fmt.Errorf("read existing key file %q: %w", keyFile, rerr)
+			}
+			if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+				return trimmed, nil
+			}
+		}
+		if rerr := os.Rename(tmpPath, keyFile); rerr != nil {
+			return "", fmt.Errorf("install key file %q: %w", keyFile, rerr)
+		}
+		cleanup = false
+		return keyB64, nil
 	}
-	cleanup = false
 	return keyB64, nil
 }
 

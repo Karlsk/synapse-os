@@ -2,7 +2,9 @@ package spi
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 
@@ -16,8 +18,22 @@ type TempFileSpec struct {
 	Key     string
 	Prefix  string
 	Suffix  string
-	Content []byte
+	Content []byte      `json:"-"`
 	Mode    os.FileMode // enforced 0600
+}
+
+// String redacts Content so temp file secrets never leak in logs.
+func (f TempFileSpec) String() string {
+	return fmt.Sprintf("TempFileSpec{key=%q, prefix=%q, suffix=%q, content=<redacted>, mode=%04o}", f.Key, f.Prefix, f.Suffix, f.Mode)
+}
+func (f TempFileSpec) GoString() string { return f.String() }
+func (f TempFileSpec) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("key", f.Key),
+		slog.String("prefix", f.Prefix),
+		slog.String("suffix", f.Suffix),
+		slog.String("content", "<redacted>"),
+	)
 }
 
 // ProcessSpec defines an isolated command invocation executed via ProcessLauncher.
@@ -27,11 +43,27 @@ type ProcessSpec struct {
 	Command       string
 	Args          []string
 	WorkDir       string
-	Env           map[string]string
+	Env           map[string]string `json:"-"`
 	StripEnvKeys  []string
-	MountFiles    []TempFileSpec
-	MergeStderr   bool // merge child stderr into stdout pipe
-	DiscardStderr bool // discard child stderr when MergeStderr is false
+	MountFiles    []TempFileSpec `json:"-"`
+	MergeStderr   bool           // merge child stderr into stdout pipe
+	DiscardStderr bool           // discard child stderr when MergeStderr is false
+}
+
+// String redacts Env and MountFiles so child credentials never leak in logs.
+func (s ProcessSpec) String() string {
+	return fmt.Sprintf("ProcessSpec{companyID=%q, ownerUserID=%q, command=%q, workDir=%q, env=<redacted>, mountFiles=%d}", s.CompanyID, s.OwnerUserID, s.Command, s.WorkDir, len(s.MountFiles))
+}
+func (s ProcessSpec) GoString() string { return s.String() }
+func (s ProcessSpec) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("company_id", s.CompanyID),
+		slog.String("owner_user_id", s.OwnerUserID),
+		slog.String("command", s.Command),
+		slog.String("work_dir", s.WorkDir),
+		slog.String("env", "<redacted>"),
+		slog.Int("mount_files", len(s.MountFiles)),
+	)
 }
 
 // ProcessHandle manages stdio streams and graceful/forced process-group teardown.
@@ -81,11 +113,30 @@ type StreamParser interface {
 
 // TapUsage wraps next so EventTokens events are intercepted and recorded via
 // rec without ever being forwarded downstream (matching UsageRecorder.java:L18-L28).
+// It snapshots uctx at wrap time, strips caller cancellation so final turn usage
+// is persisted even on disconnect, and logs recording errors instead of dropping them.
 func TapUsage(ctx context.Context, rec UsageRecorder, uctx *model.UsageContext, next EventSink) EventSink {
+	var snapshot model.UsageContext
+	hasCtx := uctx != nil
+	if hasCtx {
+		snapshot = *uctx
+	}
 	return func(ev model.AgentEvent) {
 		if ev.Type == model.EventTokens {
-			if rec != nil && uctx != nil {
-				_, _ = rec.Record(ctx, *uctx, ev.Payload)
+			if rec != nil && hasCtx {
+				recCtx := ctx
+				if recCtx == nil {
+					recCtx = context.Background()
+				}
+				recCtx = context.WithoutCancel(recCtx)
+				if _, err := rec.Record(recCtx, snapshot, ev.Payload); err != nil {
+					slog.WarnContext(recCtx, "usage record failed",
+						"source", snapshot.Source,
+						"session_id", snapshot.SessionID,
+						"cli", snapshot.CLI,
+						"err", err,
+					)
+				}
 			}
 			return
 		}

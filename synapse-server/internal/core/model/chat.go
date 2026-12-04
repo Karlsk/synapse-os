@@ -147,7 +147,7 @@ type AgentRunRequest struct {
 	Model           string
 	AllowedTools    []string
 	SkipPermissions bool
-	MCPConfig       string
+	MCPConfig       string `json:"-"`
 	SystemPrompt    string
 	Images          []ImageAttachment
 	Memory          string

@@ -274,12 +274,15 @@ func (w *streamableHTTPWire) post(id *int, method string, params any) (*http.Res
 }
 
 func firstSSEMatching(r io.Reader, id int) (rpcResponse, error) {
-	sc := newMCPScanner(r)
+	sc := newMCPScanner(io.LimitReader(r, maxMCPJSONResponseBytes))
 	var data strings.Builder
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, "data:") {
-			data.WriteString(strings.TrimSpace(line[5:]))
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.WriteString(strings.TrimPrefix(line[5:], " "))
 		} else if line == "" && data.Len() > 0 {
 			var msg rpcResponse
 			raw := data.String()
@@ -343,13 +346,18 @@ func (c *McpClient) listSSE(ctx context.Context, spec model.MCPServerSpec, cli *
 	go func() {
 		defer close(readerDone)
 		defer close(events)
-		readSSEStream(sseCtx, streamResp.Body, events)
+		readSSEStream(sseCtx, io.LimitReader(streamResp.Body, maxMCPJSONResponseBytes), events)
 	}()
 	defer func() {
 		sseCancel()
 		_ = streamResp.Body.Close()
 		<-readerDone
 	}()
+
+	anchorURL := baseURL
+	if streamResp.Request != nil && streamResp.Request.URL != nil {
+		anchorURL = streamResp.Request.URL
+	}
 
 	var postURL string
 	for postURL == "" {
@@ -362,7 +370,11 @@ func (c *McpClient) listSSE(ctx context.Context, spec model.MCPServerSpec, cli *
 			if err != nil {
 				return nil, fmt.Errorf("invalid SSE endpoint %q: %w", ev.data, err)
 			}
-			postURL = baseURL.ResolveReference(rel).String()
+			resolved := anchorURL.ResolveReference(rel)
+			if !sameSSEOrigin(anchorURL, resolved) {
+				return nil, apperror.Forbidden("MCP SSE endpoint origin mismatch")
+			}
+			postURL = resolved.String()
 		}
 	}
 
@@ -424,29 +436,81 @@ func (w *legacySSEWire) post(id *int, method string, params any) error {
 	return nil
 }
 
+func sameSSEOrigin(anchor, candidate *url.URL) bool {
+	if anchor == nil || candidate == nil {
+		return false
+	}
+	if !strings.EqualFold(anchor.Scheme, candidate.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(anchor.Hostname(), candidate.Hostname()) {
+		return false
+	}
+	if effectivePort(anchor) != effectivePort(candidate) {
+		return false
+	}
+	// Reject injected userinfo credentials unless identical to anchor.
+	if candidate.User != nil {
+		if anchor.User == nil || candidate.User.String() != anchor.User.String() {
+			return false
+		}
+	}
+	return true
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
 func readSSEStream(ctx context.Context, r io.Reader, out chan<- sseEvent) {
 	sc := newMCPScanner(r)
 	eventName := ""
+	hasData := false
 	var data strings.Builder
+	flush := func() bool {
+		if !hasData {
+			eventName = ""
+			return true
+		}
+		ev := sseEvent{name: eventName, data: data.String()}
+		eventName = ""
+		hasData = false
+		data.Reset()
+		select {
+		case out <- ev:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
 		case strings.HasPrefix(line, "event:"):
 			eventName = strings.TrimSpace(line[6:])
 		case strings.HasPrefix(line, "data:"):
-			data.WriteString(strings.TrimSpace(line[5:]))
-		case line == "" && data.Len() > 0:
-			ev := sseEvent{name: eventName, data: data.String()}
-			eventName = ""
-			data.Reset()
-			select {
-			case out <- ev:
-			case <-ctx.Done():
+			if hasData {
+				data.WriteByte('\n')
+			}
+			hasData = true
+			data.WriteString(strings.TrimPrefix(line[5:], " "))
+		case line == "":
+			if !flush() {
 				return
-			default:
 			}
 		}
 	}
+	flush()
 }
 
 func recvSSE(ctx context.Context, events <-chan sseEvent) (sseEvent, error) {
@@ -474,10 +538,10 @@ type stdioWire struct {
 }
 
 var stdioBlockedHostEnvKeys = []string{
-	"SECRET_KEY", "SUPERAGENT_SECRET_KEY",
+	"SECRET_KEY", "SUPERAGENT_SECRET_KEY", "SYNAPSE_SECRET_KEY_FILE",
 	"SUPER_ADMIN_TOKEN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN",
-	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGUSER",
-	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGPASSFILE", "PGUSER",
+	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
 	"FEISHU_APP_SECRET", "DINGTALK_CLIENT_SECRET",
 	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
 	"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
@@ -499,12 +563,13 @@ func (c *McpClient) listStdio(ctx context.Context, spec model.MCPServerSpec) ([]
 		return nil, fmt.Errorf("启动 MCP 服务失败：%w", err)
 	}
 
+	ioCtx, ioCancel := context.WithCancel(ctx)
 	incoming := make(chan rpcResponse, mcpIncomingChannelBuffer)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
 		defer close(incoming)
-		readStdioJSONLines(ctx, proc.Stdout(), incoming)
+		readStdioJSONLines(ioCtx, proc.Stdout(), incoming)
 	}()
 
 	waitDone := make(chan int, 1)
@@ -515,9 +580,13 @@ func (c *McpClient) listStdio(ctx context.Context, spec model.MCPServerSpec) ([]
 	}()
 
 	defer func() {
+		// Cancel reader context BEFORE killing/waiting so a full incoming channel
+		// can never stall cleanup for the outer timeout duration.
+		ioCancel()
 		_ = proc.Kill()
-		_ = proc.Close()
 		<-readerDone
+		<-waitDone
+		_ = proc.Close()
 	}()
 
 	return converse(&stdioWire{
@@ -626,7 +695,6 @@ func readStdioJSONLines(ctx context.Context, r io.Reader, out chan<- rpcResponse
 		case out <- msg:
 		case <-ctx.Done():
 			return
-		default:
 		}
 	}
 }

@@ -25,10 +25,10 @@ const (
 // environment on every subprocess launch (defense-in-depth against callers
 // forgetting StripEnvKeys); explicit spec.Env entries still take precedence.
 var defaultBlockedHostEnvKeys = []string{
-	"SECRET_KEY", "SUPERAGENT_SECRET_KEY",
+	"SECRET_KEY", "SUPERAGENT_SECRET_KEY", "SYNAPSE_SECRET_KEY_FILE",
 	"SUPER_ADMIN_TOKEN", "SYNAPSE_SUPER_ADMIN_TOKEN", "SYNAPSE_PROMETHEUS_TOKEN",
-	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGUSER",
-	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+	"DATABASE_URL", "SYNAPSE_PG_DSN", "PGPASSWORD", "PGPASSFILE", "PGUSER",
+	"S3_ACCESS_KEY", "S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
 	"FEISHU_APP_SECRET", "DINGTALK_CLIENT_SECRET",
 	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
 	"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
@@ -131,29 +131,54 @@ func (l *LocalLauncher) Start(ctx context.Context, spec spi.ProcessSpec) (spi.Pr
 		cleanup()
 		return nil, fmt.Errorf("open stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+
+	// Use explicit os.Pipe pairs for stdout/stderr instead of cmd.StdoutPipe /
+	// cmd.StderrPipe so cmd.Wait() never closes caller-owned read descriptors while
+	// concurrent readers (e.g. ClaudeWarmPool, McpClient, Terminate) are still draining.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("open stdout pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
 
-	var stderr io.ReadCloser
+	var stderrR, stderrW *os.File
 	switch {
 	case spec.MergeStderr:
-		cmd.Stderr = cmd.Stdout
+		cmd.Stderr = stdoutW
 	case spec.DiscardStderr:
 		cmd.Stderr = io.Discard
 	default:
-		stderr, err = cmd.StderrPipe()
+		stderrR, stderrW, err = os.Pipe()
 		if err != nil {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
 			cleanup()
 			return nil, fmt.Errorf("open stderr pipe: %w", err)
 		}
+		cmd.Stderr = stderrW
 	}
 
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		if stderrR != nil {
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+		}
 		cleanup()
 		return nil, fmt.Errorf("start command %q: %w", spec.Command, err)
+	}
+	// Close child write ends in parent immediately so EOF reaches readers once
+	// the child process group exits.
+	_ = stdoutW.Close()
+	if stderrW != nil {
+		_ = stderrW.Close()
+	}
+
+	var stderr io.ReadCloser
+	if stderrR != nil {
+		stderr = stderrR
 	}
 
 	pid := 0
@@ -165,7 +190,7 @@ func (l *LocalLauncher) Start(ctx context.Context, spec spi.ProcessSpec) (spi.Pr
 		cmd:       cmd,
 		pid:       pid,
 		stdin:     stdin,
-		stdout:    stdout,
+		stdout:    stdoutR,
 		stderr:    stderr,
 		tempFiles: created,
 		done:      make(chan struct{}),
@@ -268,10 +293,17 @@ func (h *localHandle) Kill() error {
 	return killProcGroup(h.pid)
 }
 
-// Close idempotently closes stdin and removes all mounted 0600 temporary files.
+// Close idempotently closes stdin, stdout/stderr read pipes, and removes all
+// mounted 0600 temporary files.
 func (h *localHandle) Close() error {
 	h.closeOnce.Do(func() {
 		h.closeStdin()
+		if h.stdout != nil {
+			_ = h.stdout.Close()
+		}
+		if h.stderr != nil {
+			_ = h.stderr.Close()
+		}
 		for _, p := range h.tempFiles {
 			_ = os.Remove(p)
 		}

@@ -238,17 +238,21 @@ func (p *StreamParser) parseUser(raw []byte) (*ParsedEvent, bool) {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return nil, false
 	}
+	var parts []string
 	for _, block := range msg.Message.Content {
 		if block.Type != "tool_result" {
 			continue
 		}
 		text := extractToolResultText(block.Content)
 		if strings.TrimSpace(text) != "" {
-			return &ParsedEvent{
-				Type:    model.EventToolResult,
-				Payload: text,
-			}, true
+			parts = append(parts, text)
 		}
+	}
+	if len(parts) > 0 {
+		return &ParsedEvent{
+			Type:    model.EventToolResult,
+			Payload: strings.Join(parts, "\n"),
+		}, true
 	}
 	return nil, false
 }

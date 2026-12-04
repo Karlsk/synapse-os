@@ -161,7 +161,7 @@ func (r *ClaudeRunner) Close() error {
 // no user-visible output.
 func (r *ClaudeRunner) RunChat(ctx context.Context, req model.AgentRunRequest, sink spi.EventSink) error {
 	if r.warm != nil && r.warm.Run(ctx, req, sink) {
-		return nil
+		return ctx.Err()
 	}
 	return r.Run(ctx, req, sink)
 }
@@ -256,13 +256,6 @@ func (r *ClaudeRunner) attempt(
 		}
 	}()
 
-	if len(stdinPayload) > 0 {
-		if _, werr := proc.Stdin().Write(stdinPayload); werr != nil {
-			r.logger.DebugContext(ctx, "claude stdin write failed", "session_id", req.SessionID, "error", werr)
-		}
-	}
-	_ = proc.Stdin().Close()
-
 	tail := launcher.NewRollingTail(0)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -273,6 +266,21 @@ func (r *ClaudeRunner) attempt(
 			Logger:    r.logger,
 		})
 	}()
+
+	stdinDone := make(chan struct{})
+	if stdin := proc.Stdin(); stdin != nil {
+		go func() {
+			defer close(stdinDone)
+			if len(stdinPayload) > 0 {
+				if _, werr := stdin.Write(stdinPayload); werr != nil {
+					r.logger.DebugContext(ctx, "claude stdin write failed", "session_id", req.SessionID, "error", werr)
+				}
+			}
+			_ = stdin.Close()
+		}()
+	} else {
+		close(stdinDone)
+	}
 
 	var (
 		retry       = retryNone
@@ -317,6 +325,7 @@ func (r *ClaudeRunner) attempt(
 	}
 
 	<-stderrDone
+	<-stdinDone
 	exitCode, waitErr := proc.Wait()
 
 	if retry != retryNone {

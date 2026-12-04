@@ -2,10 +2,12 @@ package httpclient
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -211,10 +213,28 @@ func isRetryableError(err error) bool {
 			return false
 		}
 	}
-	var unknownAuth x509.UnknownAuthorityError
-	var hostErr x509.HostnameError
-	var certInvalid x509.CertificateInvalidError
-	if errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &certInvalid) {
+	var (
+		unknownAuth   x509.UnknownAuthorityError
+		hostErr       x509.HostnameError
+		certInvalid   x509.CertificateInvalidError
+		constraintErr x509.ConstraintViolationError
+		insecureAlg   x509.InsecureAlgorithmError
+		unhandledExt  x509.UnhandledCriticalExtension
+		sysRootsErr   x509.SystemRootsError
+		tlsAlert      tls.AlertError
+		tlsRecHeader  tls.RecordHeaderError
+		tlsVerifyErr  *tls.CertificateVerificationError
+	)
+	if errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &constraintErr) ||
+		errors.As(err, &insecureAlg) ||
+		errors.As(err, &unhandledExt) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &tlsAlert) ||
+		errors.As(err, &tlsRecHeader) ||
+		errors.As(err, &tlsVerifyErr) {
 		return false
 	}
 	return true
@@ -226,7 +246,16 @@ func parseRetryAfter(val string, now time.Time, maxWait time.Duration) (time.Dur
 	if val == "" {
 		return 0, false
 	}
-	if secs, err := strconv.Atoi(val); err == nil && secs >= 0 {
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil && secs >= 0 {
+		const maxDurationSecs = math.MaxInt64 / int64(time.Second)
+		if maxWait > 0 {
+			maxWaitSecs := int64(maxWait / time.Second)
+			if secs > maxWaitSecs {
+				return maxWait, true
+			}
+		} else if secs >= maxDurationSecs {
+			return time.Duration(maxDurationSecs) * time.Second, true
+		}
 		d := time.Duration(secs) * time.Second
 		if maxWait > 0 && d > maxWait {
 			d = maxWait

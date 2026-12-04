@@ -398,15 +398,31 @@ func (g *McpGrants) WorkspaceFile(grant *Grant, file string) (string, error) {
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(wsReal, candidate)
 	}
-	if _, err := os.Lstat(candidate); err != nil {
+	candidateClean := filepath.Clean(candidate)
+	wsClean := filepath.Clean(grant.Workspace)
+	if absWS, err := filepath.Abs(wsClean); err == nil {
+		wsClean = filepath.Clean(absWS)
+	}
+	// Reject paths lexically outside the workspace BEFORE calling Lstat so
+	// callers cannot use "No such file" vs "Not a file" as a host file existence oracle.
+	if !isWithinLexical(wsReal, candidateClean) && !isWithinLexical(wsClean, candidateClean) {
+		return "", apperror.InvalidArg("Not a file in the task workspace: " + file)
+	}
+	linfo, err := os.Lstat(candidateClean)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return "", apperror.InvalidArg("No such file in the task workspace: " + file)
 		}
 		return "", apperror.InvalidArg("Cannot read " + file + ": " + err.Error())
 	}
 
-	realPath, err := filepath.EvalSymlinks(candidate)
+	realPath, err := filepath.EvalSymlinks(candidateClean)
 	if err != nil {
+		// Uniformly reject unresolvable symlinks inside the workspace so planted
+		// symlinks cannot probe host file existence or directory permissions.
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return "", apperror.InvalidArg("Not a file in the task workspace: " + file)
+		}
 		if os.IsNotExist(err) {
 			return "", apperror.InvalidArg("No such file in the task workspace: " + file)
 		}
@@ -414,8 +430,7 @@ func (g *McpGrants) WorkspaceFile(grant *Grant, file string) (string, error) {
 	}
 	realPath = filepath.Clean(realPath)
 
-	rel, err := filepath.Rel(wsReal, realPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+	if !isWithinLexical(wsReal, realPath) {
 		return "", apperror.InvalidArg("Not a file in the task workspace: " + file)
 	}
 	info, err := os.Stat(realPath)
@@ -423,6 +438,14 @@ func (g *McpGrants) WorkspaceFile(grant *Grant, file string) (string, error) {
 		return "", apperror.InvalidArg("Not a file in the task workspace: " + file)
 	}
 	return realPath, nil
+}
+
+func isWithinLexical(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
 
 // WithServers merges external MCP server specifications into baseConfig's

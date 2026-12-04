@@ -12,6 +12,7 @@ var (
 	reservedSlugs = map[string]struct{}{
 		"admin": {}, "api": {}, "www": {}, "root": {}, "system": {}, "login": {},
 		"mcp": {}, "static": {}, "support": {}, "help": {}, "default": {}, "platform": {},
+		"superagent": {},
 	}
 )
 

@@ -94,6 +94,28 @@ func stripSQLComments(sql string) string {
 	var out strings.Builder
 	out.Grow(len(sql))
 	for i := 0; i < len(sql); {
+		// Handle PostgreSQL escape string literals E'...' / e'...' where \' escapes a quote.
+		if (sql[i] == 'E' || sql[i] == 'e') && i+1 < len(sql) && sql[i+1] == '\'' &&
+			(i == 0 || !isSQLIdentChar(sql[i-1])) {
+			out.WriteString("''")
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '\\' && i+1 < len(sql) {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					i++
+					if i < len(sql) && sql[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
 		// Replace single-quoted string literal contents with '' so 'application/*'
 		// or '--' inside literals cannot open fake comments or trigger false positives.
 		if sql[i] == '\'' {
@@ -112,6 +134,40 @@ func stripSQLComments(sql string) string {
 			}
 			continue
 		}
+		// Preserve double-quoted identifiers verbatim so "--" or "/*" inside identifiers
+		// cannot start fake comments.
+		if sql[i] == '"' {
+			out.WriteByte('"')
+			i++
+			for i < len(sql) {
+				out.WriteByte(sql[i])
+				if sql[i] == '"' {
+					i++
+					if i < len(sql) && sql[i] == '"' {
+						out.WriteByte('"')
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Handle PostgreSQL dollar-quoted string literals $tag$...$tag$ (including $$...$$)
+		// only at token boundaries so identifiers like a$b$ cannot open a fake dollar quote.
+		if sql[i] == '$' && (i == 0 || !isSQLIdentChar(sql[i-1])) {
+			if tag, ok := matchDollarQuoteTag(sql[i:]); ok {
+				out.WriteString("''")
+				i += len(tag)
+				if end := strings.Index(sql[i:], tag); end >= 0 {
+					i += end + len(tag)
+				} else {
+					i = len(sql)
+				}
+				continue
+			}
+		}
 		if sql[i] == '-' && i+1 < len(sql) && sql[i+1] == '-' {
 			i += 2
 			for i < len(sql) && sql[i] != '\n' {
@@ -119,15 +175,22 @@ func stripSQLComments(sql string) string {
 			}
 			continue
 		}
+		// PostgreSQL supports nested /* /* ... */ */ block comments.
 		if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			depth := 1
 			i += 2
-			for i+1 < len(sql) && !(sql[i] == '*' && sql[i+1] == '/') {
+			for i < len(sql) && depth > 0 {
+				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
 				i++
-			}
-			if i+1 < len(sql) {
-				i += 2
-			} else {
-				i = len(sql)
 			}
 			out.WriteByte(' ')
 			continue
@@ -138,9 +201,50 @@ func stripSQLComments(sql string) string {
 	return out.String()
 }
 
+func isSQLIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func matchDollarQuoteTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	if s[1] == '$' {
+		return "$$", true
+	}
+	// Tag must start with ASCII letter or underscore, followed by letters/digits/underscore.
+	first := s[1]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+		return "", false
+	}
+	for j := 2; j < len(s); j++ {
+		c := s[j]
+		if c == '$' {
+			return s[:j+1], true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func checkMigratePool(pool *pgxpool.Pool) error {
+	if pool == nil {
+		return fmt.Errorf("db migrate: pool must not be nil")
+	}
+	if cfg := pool.Config(); cfg != nil && cfg.MaxConns < 2 {
+		return fmt.Errorf("db migrate requires pool MaxConns >= 2 (got %d) to avoid advisory-lock self-deadlock", cfg.MaxConns)
+	}
+	return nil
+}
+
 // MigrateUp validates all forward migrations, acquires a blocking PostgreSQL advisory
 // lock to serialize concurrent cold starts, and applies all pending goose migrations.
 func MigrateUp(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS, dir string) ([]MigrationResult, error) {
+	if err := checkMigratePool(pool); err != nil {
+		return nil, err
+	}
 	if err := ValidateMigrations(migrationsFS, dir); err != nil {
 		return nil, err
 	}
@@ -180,6 +284,9 @@ func MigrateUp(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS, dir 
 
 // MigrateDownOne rolls back the most recently applied migration under the migration advisory lock.
 func MigrateDownOne(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS, dir string) (*MigrationResult, error) {
+	if err := checkMigratePool(pool); err != nil {
+		return nil, err
+	}
 	subFS, err := subMigrationsFS(migrationsFS, dir)
 	if err != nil {
 		return nil, err
@@ -213,6 +320,9 @@ func MigrateDownOne(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS,
 
 // MigrateVersion returns the highest migration version currently recorded in goose_db_version.
 func MigrateVersion(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS, dir string) (int64, error) {
+	if pool == nil {
+		return 0, fmt.Errorf("db migrate: pool must not be nil")
+	}
 	subFS, err := subMigrationsFS(migrationsFS, dir)
 	if err != nil {
 		return 0, err

@@ -53,6 +53,24 @@ func NewRollingTail(limit int) *RollingTail {
 func (t *RollingTail) AppendLine(line string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	lineLen := len(line) + 1
+	if lineLen >= t.limit {
+		// Copy only the trailing t.limit bytes directly so a multi-MiB line
+		// never inflates t.buf's backing capacity above t.limit.
+		if cap(t.buf) < t.limit {
+			t.buf = make([]byte, t.limit)
+		} else {
+			t.buf = t.buf[:t.limit]
+		}
+		if t.limit == 1 {
+			t.buf[0] = '\n'
+			return
+		}
+		tailChars := t.limit - 1
+		copy(t.buf[:tailChars], line[len(line)-tailChars:])
+		t.buf[tailChars] = '\n'
+		return
+	}
 	t.buf = append(t.buf, line...)
 	t.buf = append(t.buf, '\n')
 	if len(t.buf) > t.limit {
@@ -99,6 +117,14 @@ func DrainStderr(ctx context.Context, r io.Reader, tail *RollingTail, opts Drain
 			continue
 		}
 		tail.AppendLine(line)
+	}
+	if err := sc.Err(); err != nil {
+		if tail != nil {
+			tail.AppendLine("[stderr truncated: " + err.Error() + "]")
+		}
+		// Keep draining remaining stderr bytes to EOF so the child process can
+		// never deadlock on a full pipe after emitting an oversized line.
+		_, _ = io.Copy(io.Discard, r)
 	}
 }
 

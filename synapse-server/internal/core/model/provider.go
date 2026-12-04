@@ -205,8 +205,8 @@ type MCPServerSpec struct {
 	Name      string
 	Transport ConnectorTransport
 	URL       string
-	Headers   map[string]string
+	Headers   map[string]string `json:"-"`
 	Command   string
 	Args      []string
-	Env       map[string]string
+	Env       map[string]string `json:"-"`
 }

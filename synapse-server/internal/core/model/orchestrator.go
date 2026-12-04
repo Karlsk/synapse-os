@@ -80,7 +80,7 @@ type EventSource struct {
 	AppID           string
 	Enabled         bool
 	OwnerExternalID string
-	BindCode        string
+	BindCode        string `json:"-"`
 	DigestTime      string // HH:mm
 	Timezone        string // IANA TZ
 	LastDigestDate  string // YYYY-MM-DD (empty if never sent)

@@ -1,10 +1,12 @@
 package claude
 
 import (
+	"bufio"
 	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -47,6 +49,7 @@ const (
 
 type scanLine struct {
 	data []byte
+	err  error
 }
 
 type keptClaude struct {
@@ -75,12 +78,15 @@ func (k *keptClaude) alive() bool {
 func (k *keptClaude) closeGraceful(grace time.Duration) {
 	k.closeOnce.Do(func() {
 		close(k.stopRead)
-		_ = k.proc.Stdin().Close()
+		if stdin := k.proc.Stdin(); stdin != nil {
+			_ = stdin.Close()
+		}
 		_ = k.proc.Terminate(grace)
-		_ = k.proc.Close()
 		<-k.exited
-		<-k.stderrDone
 		<-k.readerDone
+		<-k.stderrDone
+		// Close read pipes and delete mounted 0600 settings/MCP temp files only after exit.
+		_ = k.proc.Close()
 	})
 }
 
@@ -97,11 +103,14 @@ type ClaudeWarmPool struct {
 	reapInterval time.Duration
 	closeGrace   time.Duration
 
-	mu       sync.Mutex
-	lru      *list.List
-	byKey    map[warmKey]*list.Element
-	inFlight map[*keptClaude]struct{}
-	closed   bool
+	mu        sync.Mutex
+	lru       *list.List
+	byKey     map[warmKey]*list.Element
+	inFlight  map[*keptClaude]struct{}
+	warming   map[warmKey]struct{}
+	startWG   sync.WaitGroup
+	closed    bool
+	closeDone chan struct{}
 }
 
 // NewWarmPool creates a ClaudeWarmPool using normalized settings from cfg.
@@ -123,6 +132,8 @@ func NewWarmPool(r *ClaudeRunner, grants *mcp.McpGrants, cfg Config, logger *slo
 		lru:          list.New(),
 		byKey:        make(map[warmKey]*list.Element),
 		inFlight:     make(map[*keptClaude]struct{}),
+		warming:      make(map[warmKey]struct{}),
+		closeDone:    make(chan struct{}),
 	}
 }
 
@@ -176,6 +187,10 @@ func (p *ClaudeWarmPool) Warmup(ctx context.Context, req model.AgentRunRequest) 
 		p.mu.Unlock()
 		return apperror.Conflict("claude warm pool is closed")
 	}
+	if _, busy := p.warming[key]; busy {
+		p.mu.Unlock()
+		return nil
+	}
 	if el, ok := p.byKey[key]; ok {
 		existing := el.Value.(*keptClaude)
 		if existing.alive() && existing.fingerprint == fp {
@@ -189,7 +204,15 @@ func (p *ClaudeWarmPool) Warmup(ctx context.Context, req model.AgentRunRequest) 
 		stale = existing
 		p.setPoolGauge(p.lru.Len())
 	}
+	p.warming[key] = struct{}{}
+	p.startWG.Add(1)
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.warming, key)
+		p.mu.Unlock()
+		p.startWG.Done()
+	}()
 
 	if stale != nil {
 		stale.closeGraceful(p.closeGrace)
@@ -223,21 +246,25 @@ func (p *ClaudeWarmPool) Run(ctx context.Context, req model.AgentRunRequest, sin
 		kept = nil
 	}
 	if kept == nil {
-		if p.isClosed() {
+		if !p.beginStart() {
 			return false
 		}
 		started, startErr := p.start(ctx, key, req, fp)
 		if startErr != nil {
+			p.startWG.Done()
 			p.logger.DebugContext(ctx, "claude warm process start failed; falling back to cold",
 				"session_id", req.SessionID,
 				"error", startErr,
 			)
 			return false
 		}
-		if !p.trackInFlight(started) {
+		tracked := p.trackInFlight(started)
+		if !tracked {
 			started.closeGraceful(p.closeGrace)
+			p.startWG.Done()
 			return false
 		}
+		p.startWG.Done()
 		kept = started
 	}
 
@@ -282,6 +309,7 @@ func (p *ClaudeWarmPool) CloseAll() {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		<-p.closeDone
 		return
 	}
 	p.closed = true
@@ -296,6 +324,7 @@ func (p *ClaudeWarmPool) CloseAll() {
 	clear(p.inFlight)
 	p.setPoolGauge(0)
 	p.mu.Unlock()
+	defer close(p.closeDone)
 
 	var wg sync.WaitGroup
 	for _, k := range toClose {
@@ -306,6 +335,9 @@ func (p *ClaudeWarmPool) CloseAll() {
 		}(k)
 	}
 	wg.Wait()
+	// Wait for any in-flight start() calls that began before p.closed=true;
+	// their putBack/trackInFlight will observe p.closed and close their process.
+	p.startWG.Wait()
 }
 
 // Stats returns current idle, in-flight, and capacity counts.
@@ -319,10 +351,14 @@ func (p *ClaudeWarmPool) Stats() WarmPoolStats {
 	}
 }
 
-func (p *ClaudeWarmPool) isClosed() bool {
+func (p *ClaudeWarmPool) beginStart() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.closed
+	if p.closed {
+		return false
+	}
+	p.startWG.Add(1)
+	return true
 }
 
 func (p *ClaudeWarmPool) trackInFlight(kept *keptClaude) bool {
@@ -474,6 +510,12 @@ func (p *ClaudeWarmPool) start(ctx context.Context, key warmKey, req model.Agent
 				return
 			}
 		}
+		if err := sc.Err(); err != nil {
+			select {
+			case k.lines <- scanLine{err: err}:
+			case <-k.stopRead:
+			}
+		}
 	}()
 	go func() {
 		defer close(k.stderrDone)
@@ -485,6 +527,9 @@ func (p *ClaudeWarmPool) start(ctx context.Context, key warmKey, req model.Agent
 	}()
 	go func() {
 		defer close(k.exited)
+		// LocalLauncher decouples pipe read ends from cmd.Wait(), so reaping
+		// immediately avoids zombie processes and updates alive() promptly even
+		// if k.lines is full.
 		_, _ = proc.Wait()
 		k.dead.Store(true)
 	}()
@@ -492,7 +537,7 @@ func (p *ClaudeWarmPool) start(ctx context.Context, key warmKey, req model.Agent
 	return k, nil
 }
 
-func (p *ClaudeWarmPool) turn(ctx context.Context, k *keptClaude, req model.AgentRunRequest, sink spi.EventSink) warmOutcome {
+func (p *ClaudeWarmPool) turn(ctx context.Context, k *keptClaude, req model.AgentRunRequest, sink spi.EventSink) (outcome warmOutcome) {
 	var seq int64
 	nextSeq := func() int64 {
 		seq++
@@ -526,9 +571,26 @@ func (p *ClaudeWarmPool) turn(ctx context.Context, k *keptClaude, req model.Agen
 		}
 	}()
 
-	if _, werr := k.proc.Stdin().Write(payload); werr != nil {
+	stdin := k.proc.Stdin()
+	if stdin == nil {
 		return outcomeNothing
 	}
+	// Write stdin asynchronously so large prompts/multimodal payloads can never
+	// deadlock turnCtx cancellation or timeout if the warm child stalls.
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := stdin.Write(payload)
+		writeErrCh <- werr
+	}()
+	writeCh := writeErrCh
+	defer func() {
+		if writeCh != nil {
+			if outcome != outcomeDone {
+				k.closeGraceful(p.closeGrace)
+			}
+			<-writeCh
+		}
+	}()
 
 	if k.conversation != "" {
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventSystem, k.conversation)
@@ -536,6 +598,16 @@ func (p *ClaudeWarmPool) turn(ctx context.Context, k *keptClaude, req model.Agen
 
 	for {
 		select {
+		case werr := <-writeCh:
+			writeCh = nil
+			if werr != nil {
+				k.closeGraceful(p.closeGrace)
+				if !said {
+					return outcomeNothing
+				}
+				return outcomeBroken
+			}
+
 		case <-turnCtx.Done():
 			k.closeGraceful(p.closeGrace)
 			if !said {
@@ -559,6 +631,18 @@ func (p *ClaudeWarmPool) turn(ctx context.Context, k *keptClaude, req model.Agen
 						msg += ": " + why
 					}
 					emitEvent(sink, req.SessionID, nextSeq(), model.EventError, msg)
+				}
+				return outcomeBroken
+			}
+
+			if item.err != nil {
+				k.closeGraceful(p.closeGrace)
+				if ctx.Err() == nil {
+					if errors.Is(item.err, bufio.ErrTooLong) {
+						emitEvent(sink, req.SessionID, nextSeq(), model.EventError, "claude output line exceeded 16 MiB buffer limit")
+					} else {
+						emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("claude run failed: %v", item.err))
+					}
 				}
 				return outcomeBroken
 			}

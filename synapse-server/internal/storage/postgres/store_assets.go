@@ -379,11 +379,16 @@ func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []st
 	if err != nil {
 		return nil, err
 	}
-	if owner == "" && len(agentIDs) == 0 {
-		return []model.WorkFile{}, nil
+	// Strip empty strings from agentIDs so a caller passing []string{""} can never
+	// accidentally match all human-uploaded files (which store agent_id = '').
+	filtered := make([]string, 0, len(agentIDs))
+	for _, aid := range agentIDs {
+		if aid != "" {
+			filtered = append(filtered, aid)
+		}
 	}
-	if agentIDs == nil {
-		agentIDs = []string{}
+	if owner == "" && len(filtered) == 0 {
+		return []model.WorkFile{}, nil
 	}
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, name, kind, mime_type, size, storage, location, owner, agent_id,
@@ -391,9 +396,9 @@ func (s *workFileStore) ListFor(ctx context.Context, owner string, agentIDs []st
 		  FROM work_file
 		 WHERE company_id = $1
 		   AND deleted = FALSE
-		   AND (($2 <> '' AND owner = $2) OR agent_id = ANY($3::text[]))
+		   AND (($2 <> '' AND owner = $2) OR (agent_id <> '' AND agent_id = ANY($3::text[])))
 		 ORDER BY updated_at DESC`,
-		cid, owner, agentIDs,
+		cid, owner, filtered,
 	)
 	if err != nil {
 		return nil, db.MapError("work_file.list_for", err)
@@ -407,9 +412,7 @@ func (s *workFileStore) Untagged(ctx context.Context, limit int) ([]model.WorkFi
 	if err != nil {
 		return nil, err
 	}
-	if limit < 1 {
-		limit = 1
-	}
+	limit = clampLimit(limit, 1, 500)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, name, kind, mime_type, size, storage, location, owner, agent_id,
 		       task_id, origin, deleted, created_at, updated_at, tags, tag_state

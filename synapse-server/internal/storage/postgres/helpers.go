@@ -106,3 +106,15 @@ func splitLines(raw string) []string {
 	}
 	return out
 }
+
+// clampLimit normalizes a caller-supplied row limit into [1, maxLimit], falling
+// back to defaultLimit when limit <= 0 so no query can request unbounded rows.
+func clampLimit(limit, defaultLimit, maxLimit int) int {
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if maxLimit > 0 && limit > maxLimit {
+		return maxLimit
+	}
+	return limit
+}

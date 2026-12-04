@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
-	"strconv"
 	"strings"
 
 	"github.com/Karlsk/synapse-os/internal/core/model"
@@ -215,9 +214,11 @@ func (p *StreamParser) announceTool(item *rawCodexItem, out *[]model.AgentEvent)
 	if _, ok := toolItemTypes[item.Type]; !ok {
 		return
 	}
+	label := toolLabel(item)
 	key := item.ID
 	if key == "" {
-		key = item.Type + strconv.Itoa(len(p.announcedTools))
+		// Deduplicate item.started + item.completed pairs that omit item.ID.
+		key = item.Type + ":" + label
 	}
 	if _, seen := p.announcedTools[key]; seen {
 		return
@@ -225,7 +226,7 @@ func (p *StreamParser) announceTool(item *rawCodexItem, out *[]model.AgentEvent)
 	p.announcedTools[key] = struct{}{}
 	*out = append(*out, model.AgentEvent{
 		Type:    model.EventToolUse,
-		Payload: toolLabel(item),
+		Payload: label,
 	})
 }
 

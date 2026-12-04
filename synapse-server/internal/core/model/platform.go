@@ -34,7 +34,7 @@ type QuotaOverrides struct {
 
 // UserSession represents a persisted server-side login session in user_session.
 type UserSession struct {
-	ID         string // 32-byte cryptographically random hex (64 chars)
+	ID         string `json:"-"` // 32-byte cryptographically random hex (64 chars); never serialize
 	CompanyID  string
 	UserID     string
 	PasswordOK bool

@@ -2,6 +2,7 @@ package tenant
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,10 +10,12 @@ import (
 	"strings"
 )
 
-var safeCompanyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+const maxSymlinkHops = 40
 
-// ValidateCompanyID checks that id conforms to ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
-// and contains no ".." path traversal segments.
+var safeCompanyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+// ValidateCompanyID checks that id conforms to ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$
+// (matching PG17 company_id VARCHAR(64)) and contains no ".." path traversal segments.
 func ValidateCompanyID(id string) error {
 	if id == "" || strings.Contains(id, "..") || !safeCompanyRe.MatchString(id) {
 		return fmt.Errorf("%w: %q", ErrInvalidCompany, id)
@@ -39,14 +42,18 @@ func PathFor(root, companyID string) (string, error) {
 	return SafeJoin(root, companyID)
 }
 
-// SafeJoin safely joins relParts beneath baseDir, rejecting absolute relative
-// segments, lexical ".." escapes, and on-disk symlink escapes via EvalSymlinks.
+// SafeJoin safely joins relParts beneath baseDir, rejecting NUL bytes, absolute
+// or drive-qualified relative segments, lexical ".." escapes, and on-disk
+// single- or multi-hop symlink escapes (including dangling symlinks).
 func SafeJoin(baseDir string, relParts ...string) (string, error) {
-	if strings.TrimSpace(baseDir) == "" {
-		return "", fmt.Errorf("%w: empty base dir", ErrPathEscape)
+	if strings.TrimSpace(baseDir) == "" || strings.ContainsRune(baseDir, '\x00') {
+		return "", fmt.Errorf("%w: invalid base dir", ErrPathEscape)
 	}
 	for _, part := range relParts {
-		if filepath.IsAbs(part) || strings.HasPrefix(part, "/") || strings.HasPrefix(part, `\`) {
+		if strings.ContainsRune(part, '\x00') {
+			return "", fmt.Errorf("%w: NUL byte in path segment", ErrPathEscape)
+		}
+		if filepath.IsAbs(part) || strings.HasPrefix(part, "/") || strings.HasPrefix(part, `\`) || filepath.VolumeName(part) != "" {
 			return "", fmt.Errorf("%w: absolute segment %q", ErrPathEscape, part)
 		}
 	}
@@ -66,10 +73,13 @@ func SafeJoin(baseDir string, relParts ...string) (string, error) {
 
 	// Verify real filesystem paths when baseDir exists to defeat symlink escapes,
 	// checking the nearest existing ancestor when the leaf has not been created yet.
-	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err == nil {
 		if err := verifyNoSymlinkEscape(absBase, realBase, target); err != nil {
 			return "", err
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: cannot resolve base dir %q: %v", ErrPathEscape, absBase, err)
 	}
 	return target, nil
 }
@@ -97,22 +107,15 @@ func verifyNoSymlinkEscape(absBase, realBase, target string) error {
 				}
 				return nil
 			}
-			// Handle dangling symlinks pointing outside realBase.
+			// Handle dangling or looped symlinks iteratively using the symlink-resolved
+			// parent directory so multi-hop and parent-symlink escapes cannot bypass containment.
 			if info.Mode()&os.ModeSymlink != 0 {
-				linkTarget, rerr := os.Readlink(cur)
-				if rerr != nil {
-					return fmt.Errorf("%w: unreadable symlink %q", ErrPathEscape, cur)
-				}
-				if !filepath.IsAbs(linkTarget) {
-					linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
-				}
-				linkTarget = filepath.Clean(linkTarget)
-				if !isWithinBase(realBase, linkTarget) && !isWithinBase(absBase, linkTarget) {
-					return fmt.Errorf("%w: dangling symlink %q escapes %q", ErrPathEscape, linkTarget, realBase)
-				}
-				return nil
+				return verifyDanglingSymlinkChain(realBase, cur, maxSymlinkHops)
 			}
 			return fmt.Errorf("%w: cannot resolve %q: %v", ErrPathEscape, cur, err)
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat %q failed: %v", ErrPathEscape, cur, lerr)
 		}
 		if cur == absBase {
 			return nil
@@ -120,6 +123,76 @@ func verifyNoSymlinkEscape(absBase, realBase, target string) error {
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return nil
+		}
+		cur = parent
+	}
+}
+
+func verifyDanglingSymlinkChain(realBase, start string, remaining int) error {
+	cur := start
+	for hop := 0; hop < remaining; hop++ {
+		parentReal, err := filepath.EvalSymlinks(filepath.Dir(cur))
+		if err != nil || !isWithinBase(realBase, parentReal) {
+			return fmt.Errorf("%w: symlink parent %q escapes %q", ErrPathEscape, cur, realBase)
+		}
+		linkTarget, err := os.Readlink(cur)
+		if err != nil {
+			return fmt.Errorf("%w: unreadable symlink %q", ErrPathEscape, cur)
+		}
+		if strings.ContainsRune(linkTarget, '\x00') {
+			return fmt.Errorf("%w: NUL byte in symlink %q", ErrPathEscape, cur)
+		}
+		next := linkTarget
+		if !filepath.IsAbs(next) {
+			next = filepath.Join(parentReal, next)
+		}
+		next = filepath.Clean(next)
+		if !isWithinBase(realBase, next) {
+			return fmt.Errorf("%w: dangling symlink %q escapes %q", ErrPathEscape, next, realBase)
+		}
+		info, lerr := os.Lstat(next)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				// Re-verify nearest existing ancestor of next does not itself escape via symlink.
+				return verifyExistingAncestorWithin(realBase, filepath.Dir(next), remaining-hop-1)
+			}
+			return fmt.Errorf("%w: stat symlink target %q: %v", ErrPathEscape, next, lerr)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			realNext, err := filepath.EvalSymlinks(next)
+			if err != nil || !isWithinBase(realBase, realNext) {
+				return fmt.Errorf("%w: symlink target %q escapes %q", ErrPathEscape, next, realBase)
+			}
+			return nil
+		}
+		cur = next
+	}
+	return fmt.Errorf("%w: symlink loop detected at %q", ErrPathEscape, start)
+}
+
+func verifyExistingAncestorWithin(realBase, dir string, remaining int) error {
+	cur := dir
+	for {
+		info, lerr := os.Lstat(cur)
+		if lerr == nil {
+			realCur, err := filepath.EvalSymlinks(cur)
+			if err == nil {
+				if !isWithinBase(realBase, realCur) {
+					return fmt.Errorf("%w: ancestor %q escapes %q", ErrPathEscape, realCur, realBase)
+				}
+				return nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return verifyDanglingSymlinkChain(realBase, cur, remaining)
+			}
+			return fmt.Errorf("%w: cannot resolve ancestor %q: %v", ErrPathEscape, cur, err)
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat ancestor %q: %v", ErrPathEscape, cur, lerr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("%w: ancestor %q escapes %q", ErrPathEscape, cur, realBase)
 		}
 		cur = parent
 	}

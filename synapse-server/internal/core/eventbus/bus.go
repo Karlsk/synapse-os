@@ -91,11 +91,15 @@ func Subscribe[T any](b *Bus, fn func(ctx context.Context, ev T)) (unsubscribe f
 	entry := subEntry{
 		id: id,
 		fn: func(ctx context.Context, raw any) {
-			fn(ctx, raw.(T))
+			val, _ := raw.(T)
+			fn(ctx, val)
 		},
 	}
 
 	b.mu.Lock()
+	if b.subs == nil {
+		b.subs = make(map[reflect.Type][]subEntry)
+	}
 	b.subs[typ] = append(b.subs[typ], entry)
 	b.mu.Unlock()
 
@@ -132,16 +136,36 @@ func PublishAsync[T any](ctx context.Context, b *Bus, ev T) {
 	}
 	detached := tenant.Detach(ctx)
 	evName := typ.String()
+	sem := b.ensureSem()
 	for _, h := range handlers {
 		entry := h
 		b.beginAsync()
 		go func() {
 			defer b.endAsync()
-			b.sem <- struct{}{}
-			defer func() { <-b.sem }()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			b.invokeSafe(detached, evName, entry.fn, ev)
 		}()
 	}
+}
+
+func (b *Bus) ensureSem() chan struct{} {
+	b.mu.RLock()
+	sem := b.sem
+	b.mu.RUnlock()
+	if sem != nil {
+		return sem
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sem == nil {
+		n := b.maxAsync
+		if n <= 0 {
+			n = defaultMaxAsyncConcurrency
+		}
+		b.sem = make(chan struct{}, n)
+	}
+	return b.sem
 }
 
 // Drain blocks until all in-flight asynchronous event handlers complete or ctx

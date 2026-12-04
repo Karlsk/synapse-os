@@ -14,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/Karlsk/synapse-os/internal/infra/obs"
 )
 
 // Config defines PostgreSQL 17 connection pool and tracing parameters.
@@ -131,7 +133,7 @@ func Open(ctx context.Context, cfg Config, opts ...Option) (*DB, error) {
 
 	pcfg, err := pgxpool.ParseConfig(cfg.DSN)
 	if err != nil {
-		return nil, fmt.Errorf("parse postgres dsn: %w", err)
+		return nil, fmt.Errorf("parse postgres dsn: %s", obs.RedactDSN(err.Error()))
 	}
 	pcfg.MaxConns = cfg.MaxConns
 	pcfg.MinConns = cfg.MinConns

@@ -172,20 +172,8 @@ func (r *JSONLineRunner) Run(ctx context.Context, req model.AgentRunRequest, sin
 		EmitTokens(sink, req.SessionID, seq, used)
 	}()
 
-	// 6. Write stdin payload and close stdin immediately to signal EOF.
-	if stdin := proc.Stdin(); stdin != nil {
-		if len(stdinPayload) > 0 {
-			if _, werr := stdin.Write(stdinPayload); werr != nil && ctx.Err() == nil {
-				_ = stdin.Close()
-				_ = proc.Kill()
-				emitError(fmt.Sprintf("%s run failed: %v", cmdName, werr))
-				return nil
-			}
-		}
-		_ = stdin.Close()
-	}
-
-	// 7. Drain stderr concurrently to prevent pipe buffer deadlock.
+	// 6. Drain stderr concurrently BEFORE writing stdin so a large stdin payload
+	// can never deadlock against a child filling stderr/stdout pipes.
 	tail := launcher.NewRollingTail(launcher.DefaultStderrTailBytes)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -196,6 +184,21 @@ func (r *JSONLineRunner) Run(ctx context.Context, req model.AgentRunRequest, sin
 			IgnoreSubstrs: defaultStderrIgnoreSubstrs,
 		})
 	}()
+
+	// 7. Write stdin payload asynchronously and close stdin to signal EOF.
+	stdinDone := make(chan error, 1)
+	if stdin := proc.Stdin(); stdin != nil {
+		go func() {
+			var werr error
+			if len(stdinPayload) > 0 {
+				_, werr = stdin.Write(stdinPayload)
+			}
+			_ = stdin.Close()
+			stdinDone <- werr
+		}()
+	} else {
+		stdinDone <- nil
+	}
 
 	// 8. Scan stdout JSONL lines up to 16 MiB.
 	concluded := false
@@ -238,7 +241,10 @@ func (r *JSONLineRunner) Run(ctx context.Context, req model.AgentRunRequest, sin
 		}
 	}
 
-	// 9. Wait for exit and translate timeout / unexpected non-zero exit.
+	// 9. Join pipe goroutines BEFORE proc.Wait() (os/exec requires pipe reads to
+	// complete before Cmd.Wait closes pipe file descriptors).
+	<-stderrDone
+	stdinErr := <-stdinDone
 	exitCode, waitErr := proc.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -249,16 +255,14 @@ func (r *JSONLineRunner) Run(ctx context.Context, req model.AgentRunRequest, sin
 		return nil
 	}
 	if waitErr != nil && !concluded {
-		select {
-		case <-stderrDone:
-		case <-time.After(2 * time.Second):
-		}
 		why := strings.TrimSpace(tail.String())
 		if why != "" {
 			emitError(fmt.Sprintf("%s exited with code %d: %s", cmdName, exitCode, why))
 		} else {
 			emitError(fmt.Sprintf("%s exited with code %d", cmdName, exitCode))
 		}
+	} else if stdinErr != nil && !concluded {
+		emitError(fmt.Sprintf("%s run failed: %v", cmdName, stdinErr))
 	}
 	return nil
 }
@@ -270,14 +274,17 @@ func (r *JSONLineRunner) sessionFilePath(req model.AgentRunRequest) (string, err
 	if strings.ContainsAny(req.SessionID, `/\`) || strings.Contains(req.SessionID, "..") {
 		return "", apperror.InvalidArg("invalid session id")
 	}
-	dir := filepath.Join(req.WorkspaceDir, ".superagent")
 	name := r.adapter.Type().CLIName() + "-session-" + req.SessionID
-	return tenant.SafeJoin(dir, name)
+	return tenant.SafeJoin(req.WorkspaceDir, ".superagent", name)
 }
 
 func (r *JSONLineRunner) readSession(req model.AgentRunRequest) string {
 	path, err := r.sessionFilePath(req)
 	if err != nil {
+		return ""
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return ""
 	}
 	b, err := os.ReadFile(path)
@@ -288,17 +295,24 @@ func (r *JSONLineRunner) readSession(req model.AgentRunRequest) string {
 }
 
 func (r *JSONLineRunner) recordSession(req model.AgentRunRequest, id string) {
-	if strings.TrimSpace(id) == "" {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
 		return
 	}
 	path, err := r.sessionFilePath(req)
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(path, []byte(strings.TrimSpace(id)), 0o600)
+	// Re-verify canonical containment now that .superagent exists, then write atomically
+	// via temp+rename so a symlink planted at path can never be followed.
+	if verified, err := r.sessionFilePath(req); err != nil || verified != path {
+		return
+	}
+	_ = writeFileAtomic(dir, path, []byte(trimmed), 0o600)
 }
 
 // CanWrite reports whether req grants write or shell-execution capability

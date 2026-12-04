@@ -145,6 +145,9 @@ func (t *TurnTimer) OnEvent(ev AgentEvent) {
 	defer t.mu.Unlock()
 
 	now := t.clock()
+	if t.runEnd >= 0 && now > t.runEnd {
+		now = t.runEnd
+	}
 	t.seenLocked(ev.Type, now)
 	if ev.Type == EventToolUse {
 		name := strings.TrimSpace(ev.Payload)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -53,8 +54,11 @@ type LockLease struct {
 }
 
 // LockKeyID deterministically hashes (namespace, key) to a 64-bit PostgreSQL advisory lock ID.
+// Namespace is length-prefixed so ("a:b", "c") and ("a", "b:c") never collide.
 func LockKeyID(namespace, key string) int64 {
 	h := fnv.New64a()
+	_, _ = h.Write([]byte(strconv.Itoa(len(namespace))))
+	_, _ = h.Write([]byte{':'})
 	_, _ = h.Write([]byte(namespace))
 	_, _ = h.Write([]byte{':'})
 	_, _ = h.Write([]byte(key))
@@ -94,6 +98,14 @@ func (l *AdvisoryLocker) Acquire(ctx context.Context, namespace, key string) (*L
 	keyID := LockKeyID(namespace, key)
 	var ok bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, keyID).Scan(&ok); err != nil {
+		// If the query timed out or errored after PostgreSQL already granted the session
+		// lock on the server, returning this connection to pgxpool would leak a permanently
+		// held lock. Destroy the underlying physical connection before releasing the slot.
+		if raw := conn.Conn(); raw != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = raw.Close(closeCtx)
+			cancel()
+		}
 		conn.Release()
 		return nil, false, fmt.Errorf("pg_try_advisory_lock(%s:%s): %w", namespace, key, err)
 	}

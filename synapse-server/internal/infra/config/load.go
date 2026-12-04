@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,7 +41,7 @@ func LoadFromBytes(yamlData []byte, lookupEnv func(string) (string, bool), ov Ov
 	if len(bytes.TrimSpace(yamlData)) > 0 {
 		dec := yaml.NewDecoder(bytes.NewReader(yamlData))
 		dec.KnownFields(true)
-		if err := dec.Decode(cfg); err != nil {
+		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("parse config yaml: %w", err)
 		}
 	}

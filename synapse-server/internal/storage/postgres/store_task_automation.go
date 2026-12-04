@@ -564,7 +564,7 @@ func (s *taskLinkStore) Children(ctx context.Context, parentID string) ([]string
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT task_id
 		  FROM task_link
-		 WHERE company_id = $1 AND parent_id = $2
+		 WHERE company_id = $1 AND parent_id <> '' AND parent_id = $2
 		 ORDER BY created_at ASC`,
 		cid, parentID,
 	)
@@ -598,7 +598,7 @@ func (s *taskLinkStore) FollowUps(ctx context.Context, taskID string) ([]string,
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT task_id
 		  FROM task_link
-		 WHERE company_id = $1 AND continues_from = $2
+		 WHERE company_id = $1 AND continues_from <> '' AND continues_from = $2
 		 ORDER BY created_at ASC`,
 		cid, taskID,
 	)
@@ -872,9 +872,7 @@ func (s *automationStore) ListRuns(ctx context.Context, automationID string, lim
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampLimit(limit, 50, 1000)
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, automation_id, trigger_kind, task_id, skipped_reason, fired_at
 		  FROM automation_run
@@ -914,7 +912,7 @@ func (s *automationStore) FindRunByTask(ctx context.Context, taskID string) (*mo
 	err = s.q(ctx).QueryRow(ctx, `
 		SELECT id, automation_id, trigger_kind, task_id, skipped_reason, fired_at
 		  FROM automation_run
-		 WHERE company_id = $1 AND task_id = $2
+		 WHERE company_id = $1 AND task_id <> '' AND task_id = $2
 		 ORDER BY fired_at DESC
 		 LIMIT 1`,
 		cid, taskID,

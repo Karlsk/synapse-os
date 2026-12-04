@@ -3,6 +3,8 @@ package codex
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -268,15 +270,6 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 		runner.EmitTokens(sink, req.SessionID, nextSeq(), toks)
 	}()
 
-	if stdin := proc.Stdin(); stdin != nil {
-		if len(stdinPayload) > 0 {
-			if _, werr := stdin.Write(stdinPayload); werr != nil {
-				r.logger.DebugContext(ctx, "codex stdin write failed", "session_id", req.SessionID, "error", werr)
-			}
-		}
-		_ = stdin.Close()
-	}
-
 	tail := launcher.NewRollingTail(0)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -288,13 +281,34 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 		})
 	}()
 
-	var sawScanErr bool
+	stdinDone := make(chan struct{})
+	if stdin := proc.Stdin(); stdin != nil {
+		go func() {
+			defer close(stdinDone)
+			if len(stdinPayload) > 0 {
+				if _, werr := stdin.Write(stdinPayload); werr != nil {
+					r.logger.DebugContext(ctx, "codex stdin write failed", "session_id", req.SessionID, "error", werr)
+				}
+			}
+			_ = stdin.Close()
+		}()
+	} else {
+		close(stdinDone)
+	}
+
+	var (
+		sawScanErr  bool
+		sawTerminal bool
+	)
 	sc := launcher.NewLineScanner(proc.Stdout(), launcher.DefaultScannerMaxLine)
 	for sc.Scan() {
 		evs, _ := parser.ParseLine(sc.Bytes())
 		for _, ev := range evs {
 			if ev.Type == model.EventSystem && threadID == "" {
 				r.recordThreadID(ctx, req, ev.Payload)
+			}
+			if ev.Type == model.EventResult || ev.Type == model.EventError {
+				sawTerminal = true
 			}
 			emitEvent(sink, req.SessionID, nextSeq(), ev.Type, ev.Payload)
 		}
@@ -311,6 +325,7 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 	}
 
 	<-stderrDone
+	<-stdinDone
 	exitCode, waitErr := proc.Wait()
 
 	if ctx.Err() != nil {
@@ -320,7 +335,7 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("Codex timed out after %ds", int64(r.cfg.Timeout/time.Second)))
 		return nil
 	}
-	if (exitCode != 0 || waitErr != nil) && !parser.Finished() && !sawScanErr {
+	if (exitCode != 0 || waitErr != nil) && !parser.Finished() && !sawScanErr && !sawTerminal {
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("codex exited with code %d: %s", exitCode, tail400(tail.String())))
 	}
 	return nil
@@ -372,13 +387,27 @@ func (r *CodexRunner) buildProcessSpec(ctx context.Context, req model.AgentRunRe
 	}
 
 	env, strip := r.envPrep.ForCodex(req.Credential)
+	usedTokenVars := make(map[string]struct{})
 	for _, srv := range ParseHTTPMCPServers(req.MCPConfig) {
 		args = append(args,
 			"-c", "mcp_servers."+srv.Name+".url="+tomlQuote(srv.URL),
 			"-c", "mcp_servers."+srv.Name+`.default_tools_approval_mode="approve"`,
 		)
 		if srv.Token != "" {
-			envVar := srv.TokenEnvVar()
+			baseVar := srv.TokenEnvVar()
+			envVar := baseVar
+			if _, exists := usedTokenVars[envVar]; exists {
+				sum := sha256.Sum256([]byte(srv.Name))
+				hashed := baseVar + "_" + strings.ToUpper(hex.EncodeToString(sum[:4]))
+				envVar = hashed
+				for n := 2; ; n++ {
+					if _, dup := usedTokenVars[envVar]; !dup {
+						break
+					}
+					envVar = fmt.Sprintf("%s_%d", hashed, n)
+				}
+			}
+			usedTokenVars[envVar] = struct{}{}
 			args = append(args, "-c", "mcp_servers."+srv.Name+".bearer_token_env_var="+tomlQuote(envVar))
 			env[envVar] = srv.Token
 		}
@@ -422,8 +451,7 @@ func threadFilePath(req model.AgentRunRequest) (string, error) {
 	if strings.ContainsAny(req.SessionID, `/\`) || strings.Contains(req.SessionID, "..") {
 		return "", apperror.InvalidArg("invalid session id")
 	}
-	dir := filepath.Join(req.WorkspaceDir, ".superagent", "codex-sessions")
-	return tenant.SafeJoin(dir, req.SessionID)
+	return tenant.SafeJoin(req.WorkspaceDir, ".superagent", "codex-sessions", req.SessionID)
 }
 
 func (r *CodexRunner) readThreadID(ctx context.Context, req model.AgentRunRequest) string {
@@ -431,8 +459,8 @@ func (r *CodexRunner) readThreadID(ctx context.Context, req model.AgentRunReques
 	if err != nil {
 		return ""
 	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return ""
 	}
 	raw, err := os.ReadFile(path)
@@ -458,11 +486,43 @@ func (r *CodexRunner) recordThreadID(ctx context.Context, req model.AgentRunRequ
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		r.logger.WarnContext(ctx, "could not create codex session dir", "session_id", req.SessionID, "error", err)
 		return
 	}
-	if err := os.WriteFile(path, []byte(id), 0o600); err != nil {
+	// Re-verify canonical containment now that .superagent/codex-sessions exists,
+	// then write via temp+rename so a symlink planted at path cannot be followed.
+	if verified, err := threadFilePath(req); err != nil || verified != path {
+		r.logger.WarnContext(ctx, "codex session path escaped workspace", "session_id", req.SessionID)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".codex-thread-*.tmp")
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not create codex thread temp file", "session_id", req.SessionID, "error", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		r.logger.WarnContext(ctx, "could not chmod codex thread temp file", "session_id", req.SessionID, "error", err)
+		return
+	}
+	if _, err := tmp.Write([]byte(id)); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		r.logger.WarnContext(ctx, "could not write codex thread id", "session_id", req.SessionID, "error", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		r.logger.WarnContext(ctx, "could not close codex thread temp file", "session_id", req.SessionID, "error", err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
 		r.logger.WarnContext(ctx, "could not record codex thread id", "session_id", req.SessionID, "error", err)
 	}
 }

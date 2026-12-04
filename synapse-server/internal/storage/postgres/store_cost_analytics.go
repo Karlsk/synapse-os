@@ -139,12 +139,15 @@ func (s *usageStore) ForTask(ctx context.Context, taskID string) ([]model.UsageR
 	if err != nil {
 		return nil, err
 	}
+	if taskID == "" {
+		return []model.UsageRecord{}, nil
+	}
 	rows, err := s.q(ctx).Query(ctx, `
 		SELECT id, at, user_name, source, agent_id, task_id, session_id, cli, model,
 		       input_tokens, cache_read, cache_write, cache_write_1h, output_tokens, reasoning,
 		       cost_usd::text, cli_cost_usd::text
 		  FROM token_usage
-		 WHERE company_id = $1 AND task_id = $2
+		 WHERE company_id = $1 AND task_id <> '' AND task_id = $2
 		 ORDER BY at ASC`,
 		cid, taskID,
 	)

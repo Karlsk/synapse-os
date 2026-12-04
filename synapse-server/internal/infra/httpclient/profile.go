@@ -1,6 +1,7 @@
 package httpclient
 
 import (
+	"context"
 	"crypto/tls"
 	"log/slog"
 	"net"
@@ -176,8 +177,17 @@ func NewUntrustedEgress(opts Options) (*Client, error) {
 	if guard == nil {
 		guard = egress.PublicOnly
 	}
+	dialTimeout := opts.Timeouts.DialTimeout
+	dialContext := guard.DialContext
+	if dialTimeout > 0 {
+		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			return guard.DialContext(dialCtx, network, addr)
+		}
+	}
 	tr := &http.Transport{
-		DialContext:           guard.DialContext,
+		DialContext:           dialContext,
 		Proxy:                 nil, // Never allow proxy routing to bypass local EgressGuard validation.
 		TLSHandshakeTimeout:   opts.Timeouts.TLSHandshakeTimeout,
 		ResponseHeaderTimeout: opts.Timeouts.ResponseHeaderTimeout,

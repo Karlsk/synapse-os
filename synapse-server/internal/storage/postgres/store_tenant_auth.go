@@ -175,7 +175,10 @@ func (s *sessionStore) DeleteByUser(ctx context.Context, companyID, userID strin
 }
 
 func (s *sessionStore) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
-	tag, err := s.q(ctx).Exec(ctx, `DELETE FROM user_session WHERE expires_at < $1`, utc(now))
+	if now.IsZero() {
+		return 0, nil
+	}
+	tag, err := s.q(ctx).Exec(ctx, `DELETE FROM user_session WHERE expires_at < $1`, utcExact(now))
 	if err != nil {
 		return 0, db.MapError("session.delete_expired", err)
 	}
@@ -260,7 +263,7 @@ func (s *userStore) FindByPhone(ctx context.Context, phone string) (*model.User,
 		SELECT id, username, display_name, roles, enabled, password_hash,
 		       phone, external_id, source, created_at, updated_at, must_change_password
 		  FROM app_user
-		 WHERE company_id = $1 AND phone = $2`, cid, phone)
+		 WHERE company_id = $1 AND phone <> '' AND phone = $2`, cid, phone)
 }
 
 func (s *userStore) FindByExternalID(ctx context.Context, externalID string) (*model.User, error) {
@@ -275,7 +278,7 @@ func (s *userStore) FindByExternalID(ctx context.Context, externalID string) (*m
 		SELECT id, username, display_name, roles, enabled, password_hash,
 		       phone, external_id, source, created_at, updated_at, must_change_password
 		  FROM app_user
-		 WHERE company_id = $1 AND external_id = $2`, cid, externalID)
+		 WHERE company_id = $1 AND external_id <> '' AND external_id = $2`, cid, externalID)
 }
 
 func (s *userStore) findOne(ctx context.Context, op, query, cid, arg string) (*model.User, error) {
@@ -289,8 +292,8 @@ func (s *userStore) findOne(ctx context.Context, op, query, cid, arg string) (*m
 	return &u, nil
 }
 
-// Save updates explicitly by (company_id, id) and inserts only when no row matched.
-// Never uses ON CONFLICT (company_id, username) so duplicate usernames fail with Conflict.
+// Save atomically upserts by (company_id, id) only.
+// Never uses ON CONFLICT (company_id, username) so duplicate usernames fail with Conflict (23505).
 func (s *userStore) Save(ctx context.Context, u model.User) (*model.User, error) {
 	cid, err := s.company(ctx)
 	if err != nil {
@@ -300,32 +303,28 @@ func (s *userStore) Save(ctx context.Context, u model.User) (*model.User, error)
 	u.UpdatedAt = utc(u.UpdatedAt)
 	rolesCSV := joinCSV(u.Roles)
 
-	tag, err := s.q(ctx).Exec(ctx, `
-		UPDATE app_user
-		   SET username = $3, display_name = $4, roles = $5, enabled = $6,
-		       password_hash = $7, phone = $8, external_id = $9, source = $10,
-		       updated_at = $11, must_change_password = $12
-		 WHERE company_id = $1 AND id = $2`,
+	_, err = s.q(ctx).Exec(ctx, `
+		INSERT INTO app_user (
+			company_id, id, username, display_name, roles, enabled,
+			password_hash, phone, external_id, source, created_at, updated_at, must_change_password
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (company_id, id) DO UPDATE SET
+			username             = EXCLUDED.username,
+			display_name         = EXCLUDED.display_name,
+			roles                = EXCLUDED.roles,
+			enabled              = EXCLUDED.enabled,
+			password_hash        = EXCLUDED.password_hash,
+			phone                = EXCLUDED.phone,
+			external_id          = EXCLUDED.external_id,
+			source               = EXCLUDED.source,
+			updated_at           = EXCLUDED.updated_at,
+			must_change_password = EXCLUDED.must_change_password`,
 		cid, u.ID, u.Username, u.DisplayName, rolesCSV, u.Enabled,
 		u.PasswordHash, u.Phone, u.ExternalID, string(u.Source),
-		u.UpdatedAt, u.MustChangePassword,
+		u.CreatedAt, u.UpdatedAt, u.MustChangePassword,
 	)
 	if err != nil {
-		return nil, db.MapError("user.update", err)
-	}
-	if tag.RowsAffected() == 0 {
-		_, err = s.q(ctx).Exec(ctx, `
-			INSERT INTO app_user (
-				company_id, id, username, display_name, roles, enabled,
-				password_hash, phone, external_id, source, created_at, updated_at, must_change_password
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-			cid, u.ID, u.Username, u.DisplayName, rolesCSV, u.Enabled,
-			u.PasswordHash, u.Phone, u.ExternalID, string(u.Source),
-			u.CreatedAt, u.UpdatedAt, u.MustChangePassword,
-		)
-		if err != nil {
-			return nil, db.MapError("user.insert", err)
-		}
+		return nil, db.MapError("user.save", err)
 	}
 	return &u, nil
 }

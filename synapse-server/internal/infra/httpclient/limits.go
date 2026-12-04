@@ -103,7 +103,11 @@ type idleTimeoutReadCloser struct {
 	timeout   time.Duration
 	service   string
 	host      string
+	mu        sync.Mutex
 	timer     *time.Timer
+	timerGen  uint64
+	reading   bool
+	closed    bool
 	timedOut  atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -118,6 +122,17 @@ func newIdleTimeoutReadCloser(orig io.ReadCloser, timeout time.Duration, service
 	}
 }
 
+func (r *idleTimeoutReadCloser) onTimeout(gen uint64) {
+	r.mu.Lock()
+	if !r.reading || r.timerGen != gen || r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.timedOut.Store(true)
+	r.mu.Unlock()
+	_ = r.Close()
+}
+
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 	if r.timedOut.Load() {
 		return 0, &ClientError{
@@ -127,19 +142,34 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 			Err:     context.DeadlineExceeded,
 		}
 	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	r.reading = true
 	if r.timer == nil {
+		r.timerGen++
+		gen := r.timerGen
 		r.timer = time.AfterFunc(r.timeout, func() {
-			r.timedOut.Store(true)
-			_ = r.Close()
+			r.onTimeout(gen)
 		})
 	} else {
 		r.timer.Reset(r.timeout)
 	}
+	r.mu.Unlock()
+
 	n, err := r.orig.Read(p)
-	if !r.timer.Stop() {
-		// Callback already fired; do not reuse this timer instance.
+
+	r.mu.Lock()
+	r.reading = false
+	if r.timer != nil && !r.timer.Stop() {
+		// Callback already fired or is queued; advance generation and do not reuse this timer.
 		r.timer = nil
+		r.timerGen++
 	}
+	r.mu.Unlock()
+
 	if err != nil && r.timedOut.Load() {
 		return n, &ClientError{
 			Kind:    KindTimeout,
@@ -152,6 +182,14 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 }
 
 func (r *idleTimeoutReadCloser) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.timerGen++
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	r.mu.Unlock()
 	r.closeOnce.Do(func() {
 		r.closeErr = r.orig.Close()
 	})

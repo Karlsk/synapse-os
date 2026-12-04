@@ -31,38 +31,38 @@ func TestE2EMigrations47TablesUpDownUpAnd38StoreWiring(t *testing.T) {
 		return cnt
 	}
 
-	// 1. After initial Migrate (00001..00006): exact 48 tables (47 business/global + 1 goose_db_version).
+	// 1. After initial Migrate (00001..00007): exact 48 tables (47 business/global + 1 goose_db_version).
 	if got := countSchemaTables(); got != 48 {
 		t.Fatalf("tables after initial Migrate = %d, want 48 (47 domain/global + goose_db_version)", got)
 	}
 
-	// 2. Idempotent repeat Migrate leaves table count unchanged and version == 6.
+	// 2. Idempotent repeat Migrate leaves table count unchanged and version == 7.
 	if err := Migrate(ctx, d.Pool()); err != nil {
 		t.Fatalf("idempotent Migrate: %v", err)
 	}
 	ver, err := db.MigrateVersion(ctx, d.Pool(), MigrationsFS, "migrations")
-	if err != nil || ver != 6 {
-		t.Fatalf("MigrateVersion = (%d, %v), want (6, nil)", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("MigrateVersion = (%d, %v), want (7, nil)", ver, err)
 	}
 	if got := countSchemaTables(); got != 48 {
 		t.Fatalf("tables after idempotent Migrate = %d, want 48", got)
 	}
 
-	// 3. Step down all 6 migrations one by one -> 0 business/global tables remaining (only goose_db_version == 1).
-	for i := range 6 {
+	// 3. Step down all 7 migrations one by one -> 0 business/global tables remaining (only goose_db_version == 1).
+	for i := range 7 {
 		if err := MigrateDownOne(ctx, d.Pool()); err != nil {
 			t.Fatalf("MigrateDownOne step %d: %v", i+1, err)
 		}
 	}
 	verDown, err := db.MigrateVersion(ctx, d.Pool(), MigrationsFS, "migrations")
 	if err != nil || verDown != 0 {
-		t.Fatalf("MigrateVersion after 6 downs = (%d, %v), want (0, nil)", verDown, err)
+		t.Fatalf("MigrateVersion after 7 downs = (%d, %v), want (0, nil)", verDown, err)
 	}
 	if got := countSchemaTables(); got != 1 {
-		t.Fatalf("tables after 6 downs = %d, want 1 (goose_db_version only, 0 residual tables)", got)
+		t.Fatalf("tables after 7 downs = %d, want 1 (goose_db_version only, 0 residual tables)", got)
 	}
 
-	// 4. Re-apply all 6 migrations cleanly -> exact 48 tables restored.
+	// 4. Re-apply all 7 migrations cleanly -> exact 48 tables restored.
 	if err := Migrate(ctx, d.Pool()); err != nil {
 		t.Fatalf("Migrate re-apply: %v", err)
 	}
@@ -133,6 +133,35 @@ func TestE2EMigrations47TablesUpDownUpAnd38StoreWiring(t *testing.T) {
 	}
 	if got, err := stores.Notice.List(beta, "ada", 10); err != nil || len(got) != 0 {
 		t.Fatalf("beta Notice.List = (%+v, %v), want empty", got, err)
+	}
+
+	// 8. Hardening regressions: empty agentIDs in WorkFileStore.ListFor, zero time in DeleteExpired, empty taskID in Usage.ForTask.
+	if err := stores.WorkFile.Save(acme, model.WorkFile{
+		ID: "wf-human-1", Name: "secret.pdf", Kind: model.WorkFileOther, Storage: "local",
+		Location: "acme/wf-human-1", Owner: "alice", AgentID: "", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("WorkFile.Save: %v", err)
+	}
+	if leaked, err := stores.WorkFile.ListFor(acme, "", []string{""}); err != nil || len(leaked) != 0 {
+		t.Fatalf("WorkFile.ListFor('', ['']) = (%d, %v), want 0 (must not leak human uploads)", len(leaked), err)
+	}
+	if leaked, err := stores.WorkFile.ListFor(acme, "bob", []string{""}); err != nil || len(leaked) != 0 {
+		t.Fatalf("WorkFile.ListFor('bob', ['']) = (%d, %v), want 0 (must not leak alice's upload)", len(leaked), err)
+	}
+	if err := stores.Session.Create(ctx, model.UserSession{
+		ID: "sess-live-zero", CompanyID: "acme", UserID: "alice", PasswordOK: true,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("Session.Create: %v", err)
+	}
+	if n, err := stores.Session.DeleteExpired(ctx, time.Time{}); err != nil || n != 0 {
+		t.Fatalf("Session.DeleteExpired(zero) = (%d, %v), want (0, nil)", n, err)
+	}
+	if got, err := stores.Session.Find(ctx, "sess-live-zero"); err != nil || got == nil {
+		t.Fatalf("Session.Find after DeleteExpired(zero) = (%+v, %v), want live session intact", got, err)
+	}
+	if got, err := stores.Usage.ForTask(acme, ""); err != nil || len(got) != 0 {
+		t.Fatalf("Usage.ForTask('') = (%d, %v), want 0", len(got), err)
 	}
 }
 

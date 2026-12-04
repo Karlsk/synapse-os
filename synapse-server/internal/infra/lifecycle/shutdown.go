@@ -102,6 +102,10 @@ func (m *ShutdownManager) Shutdown(ctx context.Context) error {
 
 	var errs []error
 	for _, h := range hooks {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("shutdown canceled before hook %q: %w", h.name, err))
+			break
+		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			errs = append(errs, fmt.Errorf("shutdown budget exhausted before hook %q", h.name))
@@ -111,7 +115,7 @@ func (m *ShutdownManager) Shutdown(ctx context.Context) error {
 		if budget <= 0 || budget > rem {
 			budget = rem
 		}
-		phaseCtx, cancel := context.WithTimeout(context.Background(), budget)
+		phaseCtx, cancel := context.WithTimeout(ctx, budget)
 		start := time.Now()
 		err := m.runHook(phaseCtx, h)
 		cancel()

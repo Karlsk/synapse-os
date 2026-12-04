@@ -89,10 +89,18 @@ func New(opts Options) (*Guard, error) {
 			continue
 		}
 		if strings.HasPrefix(s, ".") {
-			g.allowedSuffixes = append(g.allowedSuffixes, strings.TrimSuffix(s, "."))
+			trimmed := strings.TrimRight(s, ".")
+			if trimmed == "" || trimmed == "." || strings.Contains(trimmed, "..") {
+				return nil, fmt.Errorf("invalid egress allowlist suffix %q", entry)
+			}
+			g.allowedSuffixes = append(g.allowedSuffixes, trimmed)
 			continue
 		}
-		g.allowedHosts[strings.TrimSuffix(s, ".")] = struct{}{}
+		host := strings.TrimRight(s, ".")
+		if host == "" || strings.Contains(host, "..") {
+			return nil, fmt.Errorf("invalid egress allowlist host %q", entry)
+		}
+		g.allowedHosts[host] = struct{}{}
 	}
 	return g, nil
 }
@@ -134,7 +142,7 @@ func ToURI(raw string) (*url.URL, error) {
 // IsPublic reports whether addr is a globally routable public IP address.
 // Unmap() is always called first to defeat ::ffff:127.0.0.1 and ::ffff:169.254.169.254 bypasses.
 func IsPublic(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
@@ -145,11 +153,32 @@ func IsPublic(addr netip.Addr) bool {
 	}
 	if addr.Is6() {
 		b := addr.As16()
-		if (b[0] & 0xfe) == 0xfc { // fc00::/7 ULA
+		// Fail closed for IPv6: only allow IANA Global Unicast (2000::/3), which
+		// automatically blocks NAT64 (64:ff9b::/96, 64:ff9b:1::/48), IPv4-translated
+		// (::ffff:0:0/96), deprecated IPv4-compatible (::/96), discard (100::/64),
+		// ULA (fc00::/7), and deprecated site-local (fec0::/10).
+		if (b[0] & 0xe0) != 0x20 {
 			return false
 		}
-		if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 { // 2001:db8::/32 documentation
+		// Exclude special-purpose sub-blocks within 2000::/3:
+		// Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID/v2 (2001:10::/28,
+		// 2001:20::/28), Documentation (2001:db8::/32), and 6to4 (2002::/16).
+		if b[0] == 0x20 && b[1] == 0x02 { // 2002::/16 6to4
 			return false
+		}
+		if b[0] == 0x20 && b[1] == 0x01 {
+			if b[2] == 0x00 && b[3] == 0x00 { // 2001::/32 Teredo
+				return false
+			}
+			if b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00 { // 2001:2::/48 Benchmarking
+				return false
+			}
+			if b[2] == 0x00 && ((b[3]&0xf0) == 0x10 || (b[3]&0xf0) == 0x20) { // ORCHID / ORCHIDv2
+				return false
+			}
+			if b[2] == 0x0d && b[3] == 0xb8 { // 2001:db8::/32 Documentation
+				return false
+			}
 		}
 		return true
 	}
@@ -303,9 +332,15 @@ func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
 		return err
 	}
 	if len(via) > 0 {
-		if prev := via[len(via)-1]; prev != nil && !sameOrigin(prev.URL, req.URL) {
+		// Go's net/http copies Authorization/Cookie from via[0] on every redirect
+		// hop across subdomains or scheme downgrades, so compare against BOTH
+		// via[0] and the immediately preceding hop.
+		first := via[0]
+		prev := via[len(via)-1]
+		if (first != nil && !sameOrigin(first.URL, req.URL)) || (prev != nil && !sameOrigin(prev.URL, req.URL)) {
 			req.Header.Del("Authorization")
 			req.Header.Del("Cookie")
+			req.Header.Del("Cookie2")
 			req.Header.Del("Proxy-Authorization")
 		}
 	}
