@@ -195,10 +195,15 @@ func TestCodexRunnerSandboxModelEffortMCPImagesAndThreadSecurity(t *testing.T) {
 		}
 		joined := strings.Join(spec.Args, " ")
 		for _, wantSub := range []string{
-			"exec --json --skip-git-repo-check",
+			"exec --json --skip-git-repo-check --ignore-user-config --ignore-rules",
 			"-s workspace-write",
-			`-c model_provider="openai"`,
-			`-c openai_base_url="https://openai.corp/v1"`,
+			`-c model_provider="openai-custom"`,
+			`-c model_providers.openai-custom.name="openai-custom"`,
+			`-c model_providers.openai-custom.base_url="https://openai.corp/v1"`,
+			`-c model_providers.openai-custom.env_key="CODEX_API_KEY"`,
+			`-c model_providers.openai-custom.wire_api="responses"`,
+			`-c model_providers.openai-custom.supports_websockets=false`,
+			`-c web_search="disabled"`,
 			`-c model_reasoning_effort="high"`,
 			`-c mcp_servers.super-mcp.url="http://127.0.0.1:18080/mcp"`,
 			`-c mcp_servers.super-mcp.default_tools_approval_mode="approve"`,
@@ -401,5 +406,32 @@ func TestCodexRunnerSandboxModelEffortMCPImagesAndThreadSecurity(t *testing.T) {
 		if len(exitEvs) != 1 || exitEvs[0].Type != model.EventError || exitEvs[0].Payload != "codex exited with code 2: "+wantTail {
 			t.Fatalf("non-zero exit evs = %+v", exitEvs)
 		}
+
+		// 4. Stdout scanner error kills child process and emits explicit EventError.
+		var scanHandle *fakeProcHandle
+		flScan := &fakeLauncher{
+			startFn: func(_ context.Context, _ spi.ProcessSpec) (spi.ProcessHandle, error) {
+				scanHandle = &fakeProcHandle{
+					stdout: io.NopCloser(codexErrReader{err: errors.New("broken codex stdout")}),
+					stderr: io.NopCloser(strings.NewReader("")),
+					waitFn: func() (int, error) { return 0, nil },
+				}
+				return scanHandle, nil
+			},
+		}
+		var scanEvs []model.AgentEvent
+		_ = codex.NewCodexRunner(codex.Config{}, flScan, nil, nil).Run(tenantCtx(t, "acme"), model.AgentRunRequest{
+			SessionID: "s-scan", WorkspaceDir: ws, Prompt: "hi",
+		}, func(ev model.AgentEvent) { scanEvs = append(scanEvs, ev) })
+		if scanHandle == nil || !scanHandle.killed.Load() {
+			t.Fatalf("expected proc.Kill() called on scanner error")
+		}
+		if len(scanEvs) != 1 || scanEvs[0].Type != model.EventError || !strings.Contains(scanEvs[0].Payload, "broken codex stdout") {
+			t.Fatalf("scanner error evs = %+v", scanEvs)
+		}
 	})
 }
+
+type codexErrReader struct{ err error }
+
+func (r codexErrReader) Read([]byte) (int, error) { return 0, r.err }

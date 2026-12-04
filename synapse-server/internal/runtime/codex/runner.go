@@ -1,8 +1,10 @@
 package codex
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -286,6 +288,7 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 		})
 	}()
 
+	var sawScanErr bool
 	sc := launcher.NewLineScanner(proc.Stdout(), launcher.DefaultScannerMaxLine)
 	for sc.Scan() {
 		evs, _ := parser.ParseLine(sc.Bytes())
@@ -297,17 +300,27 @@ func (r *CodexRunner) Run(ctx context.Context, req model.AgentRunRequest, sink s
 		}
 	}
 
+	if scanErr := sc.Err(); scanErr != nil && ctx.Err() == nil && !errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+		_ = proc.Kill()
+		sawScanErr = true
+		if errors.Is(scanErr, bufio.ErrTooLong) {
+			emitEvent(sink, req.SessionID, nextSeq(), model.EventError, "codex output line exceeded 16 MiB buffer limit")
+		} else {
+			emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("codex run failed: %v", scanErr))
+		}
+	}
+
 	<-stderrDone
 	exitCode, waitErr := proc.Wait()
 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if turnCtx.Err() == context.DeadlineExceeded {
+	if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("Codex timed out after %ds", int64(r.cfg.Timeout/time.Second)))
 		return nil
 	}
-	if (exitCode != 0 || waitErr != nil) && !parser.Finished() {
+	if (exitCode != 0 || waitErr != nil) && !parser.Finished() && !sawScanErr {
 		emitEvent(sink, req.SessionID, nextSeq(), model.EventError, fmt.Sprintf("codex exited with code %d: %s", exitCode, tail400(tail.String())))
 	}
 	return nil
@@ -318,7 +331,9 @@ func (r *CodexRunner) buildProcessSpec(ctx context.Context, req model.AgentRunRe
 		return spi.ProcessSpec{}, nil, apperror.InvalidArg("Invalid reasoning effort: " + string(r.cfg.DefaultReasoningEffort))
 	}
 
-	args := []string{"exec", "--json", "--skip-git-repo-check"}
+	// Isolate tenant runs from host ~/.codex/config.toml plugins/MCP/rules while
+	// preserving CODEX_HOME auth when Credential is nil.
+	args := []string{"exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"}
 	if req.SkipPermissions {
 		r.logger.WarnContext(ctx, "codex running with --dangerously-bypass-approvals-and-sandbox", "session_id", req.SessionID)
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
@@ -334,9 +349,22 @@ func (r *CodexRunner) buildProcessSpec(ctx context.Context, req model.AgentRunRe
 	}
 
 	if req.Credential != nil {
-		args = append(args, "-c", `model_provider="openai"`)
 		if req.Credential.BaseURL != "" {
-			args = append(args, "-c", "openai_base_url="+tomlQuote(req.Credential.BaseURL))
+			// Codex forbids overriding the reserved built-in `openai` provider entry.
+			// Define an inline custom provider for third-party/relay Responses gateways
+			// using CODEX_API_KEY via env_key (never in argv), HTTPS SSE transport,
+			// and disabled OpenAI-only server-side web_search.
+			args = append(args,
+				"-c", `model_provider="openai-custom"`,
+				"-c", `model_providers.openai-custom.name="openai-custom"`,
+				"-c", "model_providers.openai-custom.base_url="+tomlQuote(req.Credential.BaseURL),
+				"-c", `model_providers.openai-custom.env_key="CODEX_API_KEY"`,
+				"-c", `model_providers.openai-custom.wire_api="responses"`,
+				"-c", "model_providers.openai-custom.supports_websockets=false",
+				"-c", `web_search="disabled"`,
+			)
+		} else {
+			args = append(args, "-c", `model_provider="openai"`)
 		}
 	}
 	if r.cfg.DefaultReasoningEffort != ReasoningDefault {

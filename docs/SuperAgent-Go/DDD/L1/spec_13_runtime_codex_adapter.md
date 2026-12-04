@@ -1,6 +1,6 @@
 # spec 13 | Runtime Codex Adapter — OpenAI Codex 执行器、JSONL 解析、TOML MCP 注入与扩展契约
 
-- **状态**：`draft`
+- **状态**：`已实施（commit e1c131b）`
 - **篇号顺序**：13（L1 执行运行时层，V1 第二 GA 执行适配器）
 - **对应 PR**：`docs/SuperAgent-Go/DDD/README.md` 看板中的 `SA-13`
 - **预估工作量**：`1.5 人天`

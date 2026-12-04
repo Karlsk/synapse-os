@@ -111,6 +111,10 @@ func TestStreamParserFramesToolsDedupAndTokenSplit(t *testing.T) {
 		if len(evs2) != 1 || evs2[0].Type != model.EventError || evs2[0].Payload != "rate limited" {
 			t.Fatalf("top-level custom error = %+v", evs2)
 		}
+		evsReconn, _ := p.ParseLine([]byte(`{"type":"error","message":"Reconnecting... 2/5 (stream disconnected before completion: Connection reset by peer)"}`))
+		if len(evsReconn) != 1 || evsReconn[0].Type != model.EventThinking || !strings.HasPrefix(evsReconn[0].Payload, "Reconnecting... 2/5") {
+			t.Fatalf("transient reconnect error = %+v, want EventThinking", evsReconn)
+		}
 		evs3, _ := p.ParseLine([]byte(`{"type":"turn.failed","error":{"message":"sandbox denied"},"usage":{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":5}}`))
 		if len(evs3) != 1 || evs3[0].Type != model.EventError || evs3[0].Payload != "sandbox denied" {
 			t.Fatalf("turn.failed = %+v", evs3)

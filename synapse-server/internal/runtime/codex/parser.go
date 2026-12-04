@@ -147,12 +147,27 @@ func (p *StreamParser) ParseLine(line []byte) ([]model.AgentEvent, error) {
 		if strings.TrimSpace(env.Message) != "" {
 			msg = env.Message
 		}
-		out = append(out, model.AgentEvent{
-			Type:    model.EventError,
-			Payload: msg,
-		})
+		if isTransientReconnectError(msg) {
+			// Codex emits transient "Reconnecting... N/M" frames during stream
+			// recovery; surface as THINKING so successful retries never trigger
+			// terminal error handling upstream.
+			slog.Warn("codex transient reconnect", "message", msg)
+			out = append(out, model.AgentEvent{
+				Type:    model.EventThinking,
+				Payload: msg,
+			})
+		} else {
+			out = append(out, model.AgentEvent{
+				Type:    model.EventError,
+				Payload: msg,
+			})
+		}
 	}
 	return out, nil
+}
+
+func isTransientReconnectError(msg string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), "reconnecting...")
 }
 
 // Finish implements spi.StreamParser (Codex emits explicit turn.completed/turn.failed frames).
